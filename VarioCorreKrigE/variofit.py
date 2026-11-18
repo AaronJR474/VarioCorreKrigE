@@ -746,8 +746,9 @@ def make_init_and_bounds(model, h, gamma, xmax_factor=2.0, fix_nugget=True, fix_
         Lag-bin centres.
     gamma : array_like, shape (k,)
         Experimental ordinates at the lag-bin centres.
-    xmax_factor : float, default 2.0
+    xmax_factor : float or None, default 2.0
         Multiplier used to cap the upper bound of the range-like parameter.
+        If None, no upper bound is imposed.
     fix_nugget : bool, default True
         If True, fix the nugget parameter `b` at 0.
     fix_sill : bool, default False
@@ -762,8 +763,9 @@ def make_init_and_bounds(model, h, gamma, xmax_factor=2.0, fix_nugget=True, fix_
 
     Notes
     -----
-    Range-like parameters are lower-bounded away from zero and upper-bounded by
-    `xmax_factor * max(h)` to reduce unstable near-flat fits.
+    Range-like parameters are lower-bounded away from zero. When `xmax_factor`
+    is not None, they are upper-bounded by `xmax_factor * max(h)`; when None,
+    no upper bound is imposed.
     """
 
     h = np.asarray(h, float).ravel()
@@ -779,9 +781,13 @@ def make_init_and_bounds(model, h, gamma, xmax_factor=2.0, fix_nugget=True, fix_
     b0 = float(np.nanmin(g))               # nugget start
     c0 = max(float(np.nanmax(g) - b0), 1e-9)  # partial sill
 
-    # range bounds: positive, upper-capped by xmax_factor*max(h)
+    # range bounds: positive; optionally upper-capped by xmax_factor*max(h)
     r_lo = max(1e-3, 0.25 * h_min)
-    r_hi = xmax_factor * h_max if np.isfinite(h_max) and h_max > 0 else None
+    r_hi = (
+        None if xmax_factor is None
+        else xmax_factor * h_max if np.isfinite(h_max) and h_max > 0
+        else None
+    )
     r_bounds = (r_lo, r_hi)
 
     if model in ("spherical", "exponential", "gaussian", "cubic"):
@@ -822,22 +828,25 @@ def make_init_and_bounds(model, h, gamma, xmax_factor=2.0, fix_nugget=True, fix_
         c_init = max(1e-3, 0.5 * h_max)
         c_lo = max(1e-3, 0.5 * h_min)
 
-        # per-model cap
-        if model == "damped_cosine_angle":
-            model_factor = xmax_factor  # e.g., 2.0
-        else:  # "angular_dissimilarity"
-            model_factor = min(xmax_factor, 1.0)
+        # per-model cap; xmax_factor=None removes the upper bound
+        if xmax_factor is None:
+            c_hi = None
+        else:
+            if model == "damped_cosine_angle":
+                model_factor = xmax_factor  # e.g., 2.0
+            else:  # "angular_dissimilarity"
+                model_factor = min(xmax_factor, 1.0)
 
-        # cap by data AND domain
-        c_hi_raw = model_factor * h_max if (np.isfinite(h_max) and h_max > 0.0) else deg_cap
-        c_hi = min(deg_cap, c_hi_raw)
+            # cap by data AND domain
+            c_hi_raw = model_factor * h_max if (np.isfinite(h_max) and h_max > 0.0) else deg_cap
+            c_hi = min(deg_cap, c_hi_raw)
 
-        # guard against degenerate ranges (tiny/identical angles)
-        if not np.isfinite(c_hi) or c_hi <= c_lo:
-            c_hi = c_lo * 1.01
+            # guard against degenerate ranges (tiny/identical angles)
+            if not np.isfinite(c_hi) or c_hi <= c_lo:
+                c_hi = c_lo * 1.01
 
         # make sure the initial guess is feasible
-        c_init = float(np.clip(c_init, c_lo, c_hi))
+        c_init = float(max(c_init, c_lo) if c_hi is None else np.clip(c_init, c_lo, c_hi))
 
         # (c_deg, c0, b) for variogram family
         x0 = (c_init, 1.0 if fix_sill else c0, 0.0 if fix_nugget else b0)
@@ -1184,163 +1193,435 @@ def _make_lag_axis(nmax, bin_size, lag_repr="center"):
     else:
         raise ValueError("lag_repr must be one of {'center', 'edge', 'upper'}.")
 
-def _build_pair_arrays(values, coords, distance_type, max_distance, bin_size,
-                       balltree_leaf_size=40, max_neighbors=None):
+def _prepare_balltree_lag_search(
+    coordinates,
+    distance_type,
+    max_distance,
+    bin_size,
+    balltree_leaf_size=40,
+):
     """
-    Construct pairwise distance and increment arrays for experimental variogram fitting.
+    Prepare a BallTree and its query radius for one of the supported lag metrics.
 
-    For geographic, cartesian, and euclidean distances, this helper first attempts
-    to build the pair list using a BallTree radius search. If that path does not
-    yield any valid pairs, it falls back to a dense pairwise-distance calculation.
+    This helper centralizes the coordinate conversion used by the pair-building
+    and streaming variogram routines. The BallTree search radius intentionally
+    retains the existing buffer
+
+        max_distance + 0.5 * bin_size
+
+    so that candidate pairs close to the requested outer lag boundary are not
+    omitted by the neighbour search. Distances are still checked against
+    `max_distance` after conversion back to the user-facing lag units, so the
+    experimental semivariogram retains the same formal maximum lag.
+
+    Parameters
+    ----------
+    coordinates : array_like, shape (n, d) or (n,)
+        Observation coordinates.
+
+        - ``geographic``: two columns ordered as latitude and longitude in
+          decimal degrees.
+        - ``cartesian``: two columns containing x and y coordinates.
+        - ``euclidean``: one or more columns in a common linear coordinate
+          system.
+        - ``angular``: one angle in degrees per observation.
+    distance_type : {'geographic', 'geographical', 'cartesian',
+                     'euclidean', 'angular'}
+        Lag metric used by the variogram calculation. ``geographical`` is
+        accepted as an alias of ``geographic``.
+    max_distance : float
+        Maximum lag retained by the experimental semivariogram, expressed in
+        kilometres for geographic coordinates, coordinate units for linear
+        coordinates, or degrees for angular coordinates.
+    bin_size : float
+        Width of the equal-width lag bins in the same units as
+        `max_distance`.
+    balltree_leaf_size : int, default 40
+        Leaf size passed to :class:`sklearn.neighbors.BallTree`.
+
+    Returns
+    -------
+    tree : sklearn.neighbors.BallTree
+        BallTree constructed in the metric space used for neighbour queries.
+    points : ndarray, shape (n, q)
+        Coordinates supplied to the BallTree. Geographic coordinates are in
+        radians; angular coordinates are represented on the unit circle.
+    search_radius : float
+        Radius passed to ``BallTree.query_radius`` in the BallTree metric.
+    normalized_distance_type : str
+        Normalized distance-type label used to convert returned distances back
+        to the user-facing lag units.
+
+    Notes
+    -----
+    Geographic searches use the haversine metric and an Earth radius of
+    6371.227 km, consistent with the rest of this module. Angular searches map
+    each angle to ``(cos(theta), sin(theta))`` and query using chord distance;
+    this avoids constructing an ``n x n`` angular-distance matrix.
+    """
+    coords = np.asarray(coordinates, dtype=float)
+    if coords.ndim == 1:
+        coords = coords.reshape(-1, 1)
+
+    if coords.ndim != 2:
+        raise ValueError(
+            "coordinates must be a one- or two-dimensional numeric array."
+        )
+    if coords.shape[0] < 2:
+        raise ValueError("Need at least two coordinates to construct spatial pairs.")
+    if not np.all(np.isfinite(coords)):
+        raise ValueError("coordinates contain NaN or infinite values.")
+    if float(max_distance) <= 0.0:
+        raise ValueError("max_distance must be > 0.")
+    if float(bin_size) <= 0.0:
+        raise ValueError("bin_size must be > 0.")
+    if int(balltree_leaf_size) < 1:
+        raise ValueError("balltree_leaf_size must be a positive integer.")
+
+    dt = str(distance_type).lower().strip()
+    if dt == "geographical":
+        dt = "geographic"
+
+    earth_rad = 6371.227
+    search_distance = float(max_distance) + 0.5 * float(bin_size)
+
+    if dt == "geographic":
+        if coords.shape[1] != 2:
+            raise ValueError(
+                "geographic coordinates must have shape (n, 2): latitude, longitude."
+            )
+
+        points = np.deg2rad(coords[:, [0, 1]])
+        tree = BallTree(
+            points,
+            metric="haversine",
+            leaf_size=int(balltree_leaf_size),
+        )
+        search_radius = search_distance / earth_rad
+
+    elif dt == "cartesian":
+        if coords.shape[1] != 2:
+            raise ValueError(
+                "cartesian coordinates must have shape (n, 2): (x, y)."
+            )
+
+        points = coords
+        tree = BallTree(
+            points,
+            metric="euclidean",
+            leaf_size=int(balltree_leaf_size),
+        )
+        search_radius = search_distance
+
+    elif dt == "euclidean":
+        points = coords
+        tree = BallTree(
+            points,
+            metric="euclidean",
+            leaf_size=int(balltree_leaf_size),
+        )
+        search_radius = search_distance
+
+    elif dt == "angular":
+        if coords.shape[1] != 1:
+            raise ValueError(
+                "angular distance requires one angular coordinate per row."
+            )
+
+        theta = np.deg2rad(coords[:, 0])
+        points = np.column_stack([np.cos(theta), np.sin(theta)])
+        tree = BallTree(
+            points,
+            metric="euclidean",
+            leaf_size=int(balltree_leaf_size),
+        )
+
+        angular_search_distance = min(search_distance, 180.0)
+        search_radius = 2.0 * np.sin(
+            np.deg2rad(angular_search_distance) / 2.0
+        )
+
+    else:
+        raise ValueError(
+            "distance_type must be 'geographic', 'cartesian', "
+            "'euclidean', or 'angular'."
+        )
+
+    return tree, points, float(search_radius), dt
+
+def _convert_balltree_distances(distances, distance_type):
+    """
+    Convert BallTree distances back to the lag units used by the public API.
+
+    Parameters
+    ----------
+    distances : array_like
+        Distances returned by ``BallTree.query_radius``.
+    distance_type : {'geographic', 'geographical', 'cartesian',
+                 'euclidean', 'angular'}
+        Normalized distance-type label returned by
+        `_prepare_balltree_lag_search`.
+
+    Returns
+    -------
+    converted : ndarray
+        Distances in kilometres for geographic coordinates, degrees for angular
+        coordinates, or unchanged coordinate units for cartesian/euclidean
+        coordinates.
+    """
+    d = np.asarray(distances, dtype=float)
+
+    if distance_type == "geographic":
+        return d * 6371.227
+
+    if distance_type == "angular":
+        chord = np.clip(d, 0.0, 2.0)
+        return np.rad2deg(2.0 * np.arcsin(0.5 * chord))
+
+    return d
+
+def _iter_unique_balltree_pairs(
+    coordinates,
+    distance_type,
+    max_distance,
+    bin_size,
+    balltree_leaf_size=40,
+    max_neighbors=None,
+    query_chunk_size=512,
+):
+    """
+    Yield unique ``i < j`` neighbour pairs in memory-bounded query chunks.
+
+    The original implementation queried every observation at once, causing
+    ``BallTree.query_radius`` to return object arrays containing the complete
+    neighbour graph before any per-point filtering occurred. This generator
+    instead queries only `query_chunk_size` source observations at a time and
+    yields ordinary arrays for that chunk. Consequently, downstream routines
+    can either concatenate the chunks when individual pairs are required or
+    aggregate directly into lag bins without ever storing the complete pair
+    set.
+
+    Parameters
+    ----------
+    coordinates : array_like
+        Coordinates interpreted according to `distance_type`.
+    distance_type : {'geographic', 'geographical', 'cartesian',
+                     'euclidean', 'angular'}
+        Lag metric used to identify neighbouring observations.
+    max_distance : float
+        Maximum lag ultimately retained. The BallTree query itself uses
+        ``max_distance + 0.5 * bin_size``; returned distances are then checked
+        against `max_distance` in user-facing units.
+    bin_size : float
+        Lag-bin width. It contributes to the retained BallTree search buffer.
+    balltree_leaf_size : int, default 40
+        Leaf size used when constructing the BallTree.
+    max_neighbors : int or None, default None
+        Optional number of nearest forward neighbours retained for each source
+        observation after enforcing ``j > i`` and the maximum lag. This is an
+        approximation intended to reduce the total number of retained pairs.
+        Because the cap is applied per source observation, results can depend on
+        row ordering when this option is used.
+    query_chunk_size : int, default 512
+        Number of source observations submitted to each `query_radius` call.
+        Lower values reduce peak memory at the expense of additional query
+        overhead. Values between 64 and 512 are generally appropriate for large
+        datasets, depending on neighbour density.
+
+    Yields
+    ------
+    i_idx : ndarray of int64
+        Source indices for one chunk of unique pairs.
+    j_idx : ndarray of int64
+        Target indices satisfying ``j_idx > i_idx``.
+    distances : ndarray of float
+        Pair distances in the public lag units.
+
+    Notes
+    -----
+    `query_chunk_size` limits the size of the BallTree result held at one time.
+    `max_neighbors` limits retained pairs only after each chunk query has been
+    returned; it should therefore not be treated as the primary peak-memory
+    control.
+    """
+    tree, points, search_radius, dt = _prepare_balltree_lag_search(
+        coordinates,
+        distance_type,
+        max_distance,
+        bin_size,
+        balltree_leaf_size=balltree_leaf_size,
+    )
+
+    n = points.shape[0]
+    query_chunk_size = int(query_chunk_size)
+    if query_chunk_size < 1:
+        raise ValueError("query_chunk_size must be a positive integer.")
+
+    if max_neighbors is not None:
+        max_neighbors = int(max_neighbors)
+        if max_neighbors < 1:
+            raise ValueError(
+                "max_neighbors must be None or a positive integer."
+            )
+
+    distance_limit = float(max_distance)
+    distance_tolerance = (
+        32.0 * np.finfo(float).eps * max(1.0, abs(distance_limit))
+    )
+
+    for start in range(0, n, query_chunk_size):
+        stop = min(start + query_chunk_size, n)
+
+        ind_list, dist_list = tree.query_radius(
+            points[start:stop],
+            r=search_radius,
+            return_distance=True,
+            sort_results=True,
+        )
+
+        i_parts = []
+        j_parts = []
+        distance_parts = []
+
+        for local_i, (indices, raw_distances) in enumerate(
+            zip(ind_list, dist_list)
+        ):
+            i = start + local_i
+            indices = np.asarray(indices, dtype=np.int64)
+            raw_distances = np.asarray(raw_distances, dtype=float)
+
+            forward = indices > i
+            if not np.any(forward):
+                continue
+
+            js = indices[forward]
+            d_ij = _convert_balltree_distances(
+                raw_distances[forward], dt
+            )
+
+            within_limit = d_ij <= distance_limit + distance_tolerance
+            if not np.any(within_limit):
+                continue
+
+            js = js[within_limit]
+            d_ij = d_ij[within_limit]
+
+            if max_neighbors is not None:
+                js = js[:max_neighbors]
+                d_ij = d_ij[:max_neighbors]
+
+            if js.size == 0:
+                continue
+
+            i_parts.append(np.full(js.size, i, dtype=np.int64))
+            j_parts.append(js)
+            distance_parts.append(d_ij)
+
+        del ind_list, dist_list
+
+        if i_parts:
+            yield (
+                np.concatenate(i_parts),
+                np.concatenate(j_parts),
+                np.concatenate(distance_parts),
+            )
+
+def _build_pair_arrays(
+    values,
+    coords,
+    distance_type,
+    max_distance,
+    bin_size,
+    balltree_leaf_size=40,
+    max_neighbors=None,
+    query_chunk_size=512,
+):
+    """
+    Construct unique pair-distance and absolute-increment arrays in chunks.
+
+    This is the memory-safer replacement for the original `_build_pair_arrays`.
+    It uses the shared chunked BallTree iterator for every supported distance
+    type, including angular lags, and never falls back to an ``n x n`` dense
+    distance matrix.
+
+    The function still returns complete pair arrays because `variofit` requires
+    individual pairs for robust estimators and pair/point bootstrap resampling.
+    Thus, its final memory requirement remains proportional to the number of
+    retained pairs. The chunked query primarily prevents the neighbour-search
+    result itself from being materialized for all observations simultaneously.
+    The fully streaming Matheron implementation used by `multicrossvariofit`
+    avoids storing the complete pair set altogether.
 
     Parameters
     ----------
     values : array_like, shape (n,)
         Observation values.
-    coords : array_like, shape (n, d)
+    coords : array_like
         Coordinates associated with the observations.
-    distance_type : {'geographic', 'geographical', 'cartesian', 'euclidean', 'angular'}
-        Distance metric used to define lags.
+    distance_type : {'geographic', 'geographical', 'cartesian',
+                     'euclidean', 'angular'}
+        Lag metric used to construct spatial pairs.
     max_distance : float
-        Maximum lag distance retained.
+        Maximum lag retained by the experimental semivariogram.
     bin_size : float
-        Lag-bin width. Included for API symmetry with the binning step; pair
-        retention here is controlled by `max_distance`.
+        Lag-bin width. The BallTree search radius remains
+        ``max_distance + 0.5 * bin_size``.
     balltree_leaf_size : int, default 40
-        Leaf size used by BallTree where applicable.
+        Leaf size used by BallTree.
     max_neighbors : int or None, default None
-        Optional cap on the number of neighbours retained per point when BallTree
-        is used.
+        Optional cap on the nearest forward neighbours retained per source
+        observation.
+    query_chunk_size : int, default 512
+        Number of source observations queried at one time. Reduce this value
+        when the spatial network is dense and each observation has many
+        neighbours inside the search radius.
 
     Returns
     -------
-    d : ndarray
-        Pairwise distances for the retained i < j pairs.
-    dz : ndarray
-        Absolute increments |z_i - z_j| for the same retained pairs.
+    distances : ndarray, shape (n_pairs,)
+        Distances for finite-valued unique pairs satisfying ``i < j``.
+    increments : ndarray, shape (n_pairs,)
+        Absolute increments ``|z_i - z_j|`` for the same pairs.
+
+    Notes
+    -----
+    If no finite-valued pairs are found, two empty arrays are returned. The
+    downstream binning function will then issue the existing no-pairs error.
     """
-    values = np.asarray(values, float)
-    coords = np.asarray(coords, float)
-    n = len(values)
+    values = np.asarray(values, dtype=float).ravel()
+    coords = np.asarray(coords, dtype=float)
 
-    dt = str(distance_type).lower()
-    EARTH_RAD = 6371.227  # km
+    if values.shape[0] != coords.shape[0]:
+        raise ValueError(
+            "values and coords must contain the same number of rows."
+        )
 
-    d = None
-    dz = None
+    distance_parts = []
+    increment_parts = []
 
-    use_bt = dt in ("geographic", "geographical", "cartesian", "euclidean")
+    for i_idx, j_idx, distances in _iter_unique_balltree_pairs(
+        coords,
+        distance_type,
+        max_distance,
+        bin_size,
+        balltree_leaf_size=balltree_leaf_size,
+        max_neighbors=max_neighbors,
+        query_chunk_size=query_chunk_size,
+    ):
+        finite = np.isfinite(values[i_idx]) & np.isfinite(values[j_idx])
+        if not np.any(finite):
+            continue
 
-    if use_bt:
-        if dt in ("geographic", "geographical"):
-            lat_deg = coords[:, 0]
-            lon_deg = coords[:, 1]
-            lat_rad = np.deg2rad(lat_deg)
-            lon_rad = np.deg2rad(lon_deg)
-            pts = np.column_stack([lat_rad, lon_rad])
+        i_use = i_idx[finite]
+        j_use = j_idx[finite]
 
-            tree = BallTree(pts, metric="haversine", leaf_size=balltree_leaf_size)
-            radius = (float(max_distance) + 0.5 * float(bin_size)) / EARTH_RAD
+        distance_parts.append(distances[finite])
+        increment_parts.append(np.abs(values[i_use] - values[j_use]))
 
-            ind_list, dist_list = tree.query_radius(
-                pts, r=radius, return_distance=True, sort_results=True
-            )
+    if not distance_parts:
+        return np.empty(0, dtype=float), np.empty(0, dtype=float)
 
-            d_list = []
-            dz_list = []
-            for i in range(n):
-                inds = ind_list[i]
-                dists_rad = dist_list[i]
-
-                mask = inds > i
-                if not np.any(mask):
-                    continue
-
-                js = inds[mask]
-                d_ij = dists_rad[mask] * EARTH_RAD
-
-                if max_neighbors is not None and max_neighbors > 0:
-                    js = js[:max_neighbors]
-                    d_ij = d_ij[:max_neighbors]
-
-                d_list.append(d_ij)
-                dz_list.append(np.abs(values[i] - values[js]))
-
-            if d_list:
-                d = np.concatenate(d_list)
-                dz = np.concatenate(dz_list)
-
-        elif dt in ("cartesian", "euclidean"):
-            pts = coords
-            tree = BallTree(pts, metric="euclidean", leaf_size=balltree_leaf_size)
-            radius = float(max_distance) + 0.5 * float(bin_size)
-
-            ind_list, dist_list = tree.query_radius(
-                pts, r=radius, return_distance=True, sort_results=True
-            )
-
-            d_list = []
-            dz_list = []
-            for i in range(n):
-                inds = ind_list[i]
-                dists = dist_list[i]
-
-                mask = inds > i
-                if not np.any(mask):
-                    continue
-
-                js = inds[mask]
-                d_ij = dists[mask]
-
-                if max_neighbors is not None and max_neighbors > 0:
-                    js = js[:max_neighbors]
-                    d_ij = d_ij[:max_neighbors]
-
-                d_list.append(d_ij)
-                dz_list.append(np.abs(values[i] - values[js]))
-
-            if d_list:
-                d = np.concatenate(d_list)
-                dz = np.concatenate(dz_list)
-
-    # fallback to dense matrix
-    if (d is None) or (dz is None) or (d.size == 0):
-        if dt in ("geographic", "geographical"):
-            lat = coords[:, 0]
-            lon = coords[:, 1]
-            dist_full = np.asarray(
-                haversine_oq(lon, lat, lon, lat, radians=False, earth_rad=EARTH_RAD),
-                dtype=float,
-            )
-        elif dt == "cartesian":
-            if coords.shape[1] != 2:
-                raise ValueError("cartesian requires coordinates shape (n,2): (x, y)")
-            dx = coords[:, None, 0] - coords[None, :, 0]
-            dy = coords[:, None, 1] - coords[None, :, 1]
-            dist_full = np.hypot(dx, dy)
-        elif dt == "euclidean":
-            diff = coords[:, None, :] - coords[None, :, :]
-            dist_full = np.linalg.norm(diff, axis=-1)
-        elif dt == "angular":
-            theta_deg = np.asarray(coords, float)
-            if theta_deg.ndim == 2:
-                if theta_deg.shape[1] != 1:
-                    raise ValueError("angular distance requires a single angular coordinate per row.")
-            theta = np.radians(theta_deg.ravel())
-            cos_diff = np.cos(theta[:, None] - theta[None, :])
-            ang_rad = np.arccos(np.clip(cos_diff, -1.0, 1.0))
-            dist_full = np.degrees(ang_rad)
-        else:
-            raise ValueError(
-                "Invalid distance_type: choose 'geographic', 'geographical', "
-                "'cartesian', 'angular', or 'euclidean'"
-            )
-
-        iu, ju = np.triu_indices(n, k=1)
-        d = dist_full[iu, ju]
-        dz = np.abs(values[iu] - values[ju])
-
-    return d, dz
+    return np.concatenate(distance_parts), np.concatenate(increment_parts)
 
 def _binned_semivariogram_from_pairs(
     d,
@@ -1486,7 +1767,7 @@ def variofit(values, coordinates, distance_type, max_distance, bin_size, estimat
              weight_params, xmax_factor=2.0, fix_nugget=True, fix_sill=False, plot=False, plot_path=None,
              balltree_leaf_size=40, max_neighbors=None,
              bootstrap=None, bootstrap_method="pair", bootstrap_ci=(2.5, 97.5), random_state=None,
-             transform=None, lag_repr="center"):
+             transform=None, lag_repr="center", query_chunk_size=512):
     """
     Compute an experimental semivariogram and fit a user-selected variogram model,
     optionally with bootstrap resampling for uncertainty quantification.
@@ -1502,7 +1783,8 @@ def variofit(values, coordinates, distance_type, max_distance, bin_size, estimat
         If distance_type == 'cartesian', coordinates are (x, y).
         If distance_type == 'euclidean', coordinates are in linear units
         (e.g., km, m, or dimensionless).
-    distance_type : {'geographic', 'cartesian', 'euclidean', 'angular'}
+    distance_type : {'geographic', 'geographical', 'cartesian',
+                 'euclidean', 'angular'}
         Distance metric for lag computation.
         'geographic' uses haversine distance over a sphere
         (Earth radius 6371.227 km), returning lags in km.
@@ -1541,9 +1823,10 @@ def variofit(values, coordinates, distance_type, max_distance, bin_size, estimat
         `alpha` is ignored for 'inverse-linear weighting' and
         'exponential weighting'.
         If None, defaults to b = 0.25 * max(h), alpha = 1.0.
-    xmax_factor : float, default 2.0
-        Scaling factor used when constructing upper bounds and initial guesses
-        for the model range parameter in `make_init_and_bounds`.
+    xmax_factor : float or None, default 2.0
+        Scaling factor used when constructing the upper bound of the model
+        range parameter in `make_init_and_bounds`. If None, no upper bound
+        is imposed.
     fix_nugget : bool, default True
         If True, fixes the nugget (b) to 0.0 during fitting.
     fix_sill : bool, default False
@@ -1558,10 +1841,21 @@ def variofit(values, coordinates, distance_type, max_distance, bin_size, estimat
         Optional file path for saving the plot. If None, the plot is shown
         interactively.
     balltree_leaf_size : int, default 40
-        Leaf size for BallTree. Only used for
-        'geographic', 'cartesian', and 'euclidean' distance types.
+        Leaf size used by the BallTree for every supported distance type.
+        Angular lags are represented on the unit circle and queried using
+        Euclidean chord distance.
     max_neighbors : int or None, default None
-        If not None, caps the number of neighbors per point when using BallTree.
+        Maximum number of nearest forward neighbours retained for each source
+        observation after enforcing ``j > i`` and `max_distance`.
+
+        If None, every unique pair within `max_distance` is retained. A positive
+        integer produces an approximate variogram and can make the result depend
+        on observation row order.
+    query_chunk_size : int, default 512
+        Number of source observations submitted to each BallTree radius query.
+        This controls temporary neighbour-query memory only and does not remove,
+        subsample, or otherwise change the retained pair set. Lower values reduce
+        peak memory at the cost of additional query overhead.
     bootstrap : int or None, default None
         Number of bootstrap replicates. If None, no bootstrapping is performed
         and only the fitted experimental semivariogram is returned.
@@ -1735,6 +2029,7 @@ def variofit(values, coordinates, distance_type, max_distance, bin_size, estimat
         values, coords, distance_type, max_distance, bin_size,
         balltree_leaf_size=balltree_leaf_size,
         max_neighbors=max_neighbors,
+        query_chunk_size=query_chunk_size,
     )
 
     h_full, n_full, gamma_full, h_lag, n_obs, gamma = _binned_semivariogram_from_pairs(
@@ -1872,9 +2167,14 @@ def variofit(values, coordinates, distance_type, max_distance, bin_size, estimat
                     coords_b = coords[point_draw]
 
                     d_b, dz_b = _build_pair_arrays(
-                        values_b, coords_b, distance_type, max_distance, bin_size,
+                        values_b,
+                        coords_b,
+                        distance_type,
+                        max_distance,
+                        bin_size,
                         balltree_leaf_size=balltree_leaf_size,
                         max_neighbors=max_neighbors,
+                        query_chunk_size=query_chunk_size,
                     )
 
                 # --------------------------
@@ -2155,8 +2455,742 @@ def variofit(values, coordinates, distance_type, max_distance, bin_size, estimat
             plt.close(fig)
         else:
             plt.show()
-
+            plt.close(fig)
     return h_lag, n_obs, gamma, params, r2_wls, r2_ols
+
+def variofitpool(
+    df,
+    values_col,
+    index_col,
+    coord_cols,
+    distance_type,
+    max_distance,
+    bin_size,
+    estimator_type,
+    model_type,
+    weight_fn=None,
+    weight_params=None,
+    xmax_factor=2.0,
+    fix_nugget=True,
+    fix_sill=False,
+    plot=False,
+    plot_path=None,
+    show_progress=True,
+    balltree_leaf_size=40,
+    max_neighbors=None,
+    transform=None,
+    lag_repr="center",
+    query_chunk_size=512,
+):
+    """
+    Fit one stationary variogram to spatial pairs pooled across independent groups.
+
+    Spatial pairs are constructed only within each level of `index_col` and are
+    pooled before lag binning and model fitting. No cross-group pair is ever
+    formed. This is intended for repeated spatial fields such as event-specific
+    ground-motion residuals, where each event represents a realization of the
+    same underlying stationary spatial process.
+
+    For the Matheron estimator, the pooled experimental semivariogram is
+
+        gamma_hat(h)
+            = [sum_e sum_(j,k in B_h,e) 0.5 * (z_ej - z_ek)^2]
+              / [sum_e N_e(h)],
+
+    where e indexes groups/events and N_e(h) is the number of retained
+    within-group pairs in lag bin h.
+
+    Thus, the estimator is pair-weighted: events contributing more valid
+    within-event pairs to a lag bin contribute proportionally more information
+    to that bin.
+
+    For Cressie-Hawkins and Dowd, all within-group increments belonging to a lag
+    bin are pooled first and the selected robust estimator is applied to the
+    pooled increment sample.
+
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        Input table containing the values, group IDs, and coordinates.
+    values_col : str
+        Column containing the scalar field to variogram, e.g. a standardized
+        within-event residual such as 'pSA_1.0'.
+    index_col : str
+        Column defining independent realizations, e.g. 'evid'. Only observations
+        having the same value of `index_col` can form spatial pairs.
+    coord_cols : tuple[str, str], list[str], or str
+        Coordinate columns interpreted according to `distance_type`:
+
+        - geographic/geographical: (lat_col, lon_col), in degrees;
+        - cartesian: (x_col, y_col), in linear units;
+        - euclidean: one or more coordinate columns;
+        - angular: one angular column in degrees.
+    distance_type : {'geographic', 'geographical', 'cartesian',
+                     'euclidean', 'angular'}
+        Spatial lag metric. Geographic lags are returned in km.
+    max_distance : float
+        Maximum retained lag.
+    bin_size : float
+        Equal-width lag-bin size.
+    estimator_type : {'Matheron', 'CressieHawkins', 'Dowd'}
+        Experimental semivariogram estimator.
+    model_type : {'exponential', 'cubic', 'powered_exponential', 'matern',
+                  'gaussian', 'spherical', 'damped_cosine_angle',
+                  'angular_dissimilarity'}
+        Stationary variogram model to fit.
+    weight_fn : {None, 'ols', 'inverse-linear weighting',
+                 'inverse-linear squared weighting', 'exponential weighting',
+                 'powered weighting', 'linear weighting'}, default None
+        Lag-bin weighting used in the WLS model fit.
+    weight_params : list, dict, or None, default None
+        Parameters controlling `weight_fn`.
+    xmax_factor : float, default 2.0
+        Multiplier used by `make_init_and_bounds` for the upper range bound.
+    fix_nugget : bool, default True
+        If True, fix the nugget parameter to zero.
+    fix_sill : bool, default False
+        If True, constrain total sill c0 + b to one.
+    plot : bool, default False
+        If True, plot the pooled experimental variogram and fitted model.
+    plot_path : str or None, default None
+        Optional output path for the figure.
+    show_progress : bool, default True
+        If True, show progress while constructing within-group pair sets.
+    balltree_leaf_size : int, default 40
+        BallTree leaf size.
+    max_neighbors : int or None, default None
+        Optional maximum number of retained forward neighbours per observation,
+        applied independently within each group.
+    transform : {None, 'correlation'}, default None
+        If 'correlation', fit in semivariogram space but return the normalized
+        correlation-form ordinates and parameters used elsewhere in this module.
+    lag_repr : {'center', 'edge', 'upper'}, default 'center'
+        Representative lag attached to each bin.
+    query_chunk_size : int, default 512
+        Number of source observations passed to each BallTree radius query.
+
+    Returns
+    -------
+    h_lag : ndarray, shape (k, 1)
+        Representative lags for non-empty pooled bins.
+    n_obs : ndarray, shape (k, 1)
+        Total number of within-group pairs in each pooled bin.
+    gamma : ndarray, shape (k, 1)
+        Pooled experimental semivariance, or correlation if
+        `transform='correlation'`.
+    params : dict
+        Fitted stationary model parameters.
+    r2_wls : float
+        Weighted R-squared of the fitted model.
+    r2_ols : float
+        Ordinary R-squared of the fitted model.
+
+    Notes
+    -----
+    `variofitpool` differs from `variofitmulti`:
+
+    - `variofitmulti` fits one variogram independently for each group;
+    - `variofitpool` constructs pairs independently within each group but fits
+      one common stationary variogram to the pooled pair population.
+
+    The pooled experimental estimator is pair-weighted rather than event-weighted.
+    """
+    _validate_transform(transform)
+
+    if values_col not in df.columns:
+        raise ValueError(f"values_col '{values_col}' is not present in df.")
+
+    if index_col not in df.columns:
+        raise ValueError(f"index_col '{index_col}' is not present in df.")
+
+    dt = str(distance_type).lower().strip()
+
+    if dt == "geographical":
+        dt_pass = "geographical"
+    elif dt in {"geographic", "cartesian", "euclidean", "angular"}:
+        dt_pass = dt
+    else:
+        raise ValueError(
+            "Invalid distance_type: choose 'geographic', 'geographical', "
+            "'cartesian', 'euclidean', or 'angular'."
+        )
+
+    if estimator_type == "Matheron":
+        semivarioest_fn = matheron
+    elif estimator_type == "CressieHawkins":
+        semivarioest_fn = cressie_hawkins
+    elif estimator_type == "Dowd":
+        semivarioest_fn = dowd
+    else:
+        raise ValueError(
+            "Invalid estimator: choose 'Matheron', 'CressieHawkins', or 'Dowd'."
+        )
+
+    if model_type not in VARIOGRAM_MODELS:
+        raise ValueError(
+            "Invalid model_type. Choose one of: "
+            + ", ".join(VARIOGRAM_MODELS.keys())
+        )
+
+    semivariomodel_fn = VARIOGRAM_MODELS[model_type]
+
+    if float(max_distance) <= 0.0:
+        raise ValueError("max_distance must be > 0.")
+
+    if float(bin_size) <= 0.0:
+        raise ValueError("bin_size must be > 0.")
+
+    def get_coords(gdf):
+        if dt in ("geographic", "geographical"):
+            if not isinstance(coord_cols, (list, tuple)) or len(coord_cols) != 2:
+                raise ValueError(
+                    "geographic/geographical requires "
+                    "coord_cols=(lat_col, lon_col)."
+                )
+
+            return gdf[list(coord_cols)].to_numpy(dtype=float)
+
+        if dt == "cartesian":
+            if not isinstance(coord_cols, (list, tuple)) or len(coord_cols) != 2:
+                raise ValueError(
+                    "cartesian requires coord_cols=(x_col, y_col)."
+                )
+
+            return gdf[list(coord_cols)].to_numpy(dtype=float)
+
+        if dt == "euclidean":
+            if isinstance(coord_cols, str):
+                cols = [coord_cols]
+            else:
+                cols = list(coord_cols)
+
+            if len(cols) < 1:
+                raise ValueError(
+                    "euclidean requires at least one coordinate column."
+                )
+
+            return gdf[cols].to_numpy(dtype=float)
+
+        if isinstance(coord_cols, str):
+            col = coord_cols
+        elif isinstance(coord_cols, (list, tuple)) and len(coord_cols) == 1:
+            col = coord_cols[0]
+        else:
+            raise ValueError(
+                "angular requires one coordinate column."
+            )
+
+        return gdf[col].to_numpy(dtype=float)
+
+    work = df.copy()
+    work = work.loc[work[index_col].notna()]
+
+    gb = work.groupby(
+        index_col,
+        sort=False,
+        observed=False,
+    )
+
+    distance_parts = []
+    increment_parts = []
+
+    group_iter = gb
+
+    if show_progress:
+        group_iter = tqdm(
+            gb,
+            total=gb.ngroups,
+            desc="Pooling within-group pairs",
+        )
+
+    for _, gdf in group_iter:
+        vals = gdf[values_col].to_numpy(dtype=float)
+        coords = get_coords(gdf)
+
+        coords_array = np.asarray(coords, dtype=float)
+
+        if coords_array.ndim == 1:
+            coord_valid = np.isfinite(coords_array)
+        else:
+            coord_valid = np.all(
+                np.isfinite(coords_array),
+                axis=1,
+            )
+
+        valid = np.isfinite(vals) & coord_valid
+
+        if np.count_nonzero(valid) < 2:
+            continue
+
+        vals = vals[valid]
+        coords = coords[valid]
+
+        d_g, dz_g = _build_pair_arrays(
+            vals,
+            coords,
+            dt_pass,
+            max_distance,
+            bin_size,
+            balltree_leaf_size=balltree_leaf_size,
+            max_neighbors=max_neighbors,
+            query_chunk_size=query_chunk_size,
+        )
+
+        if d_g.size == 0:
+            continue
+
+        distance_parts.append(d_g)
+        increment_parts.append(dz_g)
+
+    if not distance_parts:
+        raise ValueError(
+            "No valid within-group spatial pairs were found. "
+            "Check index_col, coordinates, max_distance, and the "
+            "available observations per group."
+        )
+
+    d = np.concatenate(distance_parts)
+    dz = np.concatenate(increment_parts)
+
+    _, _, _, h_lag, n_obs, gamma_raw = \
+        _binned_semivariogram_from_pairs(
+            d,
+            dz,
+            bin_size,
+            max_distance,
+            estimator_type,
+            semivarioest_fn,
+            lag_repr=lag_repr,
+        )
+
+    if h_lag.size == 0:
+        raise ValueError(
+            "No non-empty pooled lag bins were found after "
+            "within-group pairing."
+        )
+
+    h = h_lag.ravel()
+    g = gamma_raw.ravel()
+    m = n_obs.ravel()
+
+    if weight_fn is None or str(weight_fn).lower() == "ols":
+        weights = np.ones_like(
+            h,
+            dtype=float,
+        )
+
+    else:
+        if weight_params is None:
+            weight_params_fit = [
+                0.25 * float(h.max()),
+                1.0,
+            ]
+
+        elif isinstance(weight_params, dict):
+            weight_params_fit = [
+                weight_params.get(
+                    "b",
+                    0.25 * float(h.max()),
+                ),
+                weight_params.get(
+                    "alpha",
+                    1.0,
+                ),
+            ]
+
+        else:
+            weight_params_fit = list(weight_params)
+
+        weights = compute_distance_weights(
+            h,
+            m,
+            weight_type=weight_fn,
+            weight_params=weight_params_fit,
+        )
+
+    if fix_sill and not fix_nugget:
+        x0_full, bounds_full = make_init_and_bounds(
+            model_type,
+            h,
+            g,
+            xmax_factor=xmax_factor,
+            fix_nugget=False,
+            fix_sill=False,
+        )
+
+        x0, bounds = \
+            _compress_init_bounds_fixed_total_sill(
+                model_type,
+                x0_full,
+                bounds_full,
+            )
+
+        result = minimize(
+            fun=lambda theta: _objective_func_fixed_total_sill(
+                theta,
+                h,
+                g,
+                weights,
+                model_type,
+                semivariomodel_fn,
+            ),
+            x0=x0,
+            bounds=bounds,
+        )
+
+        if not result.success:
+            raise RuntimeError(
+                "Variogram-model optimization failed: "
+                f"{result.message}"
+            )
+
+        theta_hat = np.asarray(
+            _expand_theta_fixed_total_sill(
+                model_type,
+                result.x,
+            ),
+            dtype=float,
+        )
+
+    else:
+        x0, bounds = make_init_and_bounds(
+            model_type,
+            h,
+            g,
+            xmax_factor=xmax_factor,
+            fix_nugget=fix_nugget,
+            fix_sill=fix_sill,
+        )
+
+        result = minimize(
+            fun=lambda theta: objective_func(
+                theta,
+                h,
+                g,
+                weights,
+                semivariomodel_fn,
+            ),
+            x0=x0,
+            bounds=bounds,
+        )
+
+        if not result.success:
+            raise RuntimeError(
+                "Variogram-model optimization failed: "
+                f"{result.message}"
+            )
+
+        theta_hat = np.asarray(
+            result.x,
+            dtype=float,
+        )
+
+    g_fit_bins_raw = semivariomodel_fn(
+        h,
+        *theta_hat,
+    )
+
+    r2_wls = r2_score_weighted(
+        g,
+        g_fit_bins_raw,
+        w=weights,
+    )
+
+    r2_ols = r2_score_weighted(
+        g,
+        g_fit_bins_raw,
+        w=None,
+    )
+
+    params_raw = pack_params(
+        model_type,
+        theta_hat,
+    )
+
+    xlag_fit = np.linspace(
+        0.0,
+        float(
+            np.max(h_lag[:, 0])
+            + bin_size / 2.0
+        ),
+        1000,
+    )
+
+    gamma_pred_raw = semivariomodel_fn(
+        xlag_fit,
+        *theta_hat,
+    )
+
+    if transform is None:
+        gamma = np.asarray(
+            gamma_raw,
+            dtype=float,
+        )
+
+        params = params_raw
+        gamma_pred = gamma_pred_raw
+
+    else:
+        sill = _get_total_sill_from_params(
+            params_raw
+        )
+
+        params = _pack_corr_params_from_vario(
+            model_type,
+            params_raw,
+        )
+
+        gamma = _gamma_to_correlation(
+            np.asarray(
+                gamma_raw[:, 0],
+                dtype=float,
+            ),
+            sill,
+        ).reshape(-1, 1)
+
+        gamma_pred = _evaluate_model_from_params(
+            model_type,
+            xlag_fit,
+            params,
+            transform="correlation",
+        )
+
+    if plot:
+        fig = plt.figure(
+            figsize=(12, 7),
+            dpi=200,
+        )
+
+        gs_plot = gridspec.GridSpec(
+            2,
+            1,
+            height_ratios=[1, 3],
+        )
+
+        ax0 = plt.subplot(
+            gs_plot[0]
+        )
+
+        ax0.bar(
+            h_lag[:, 0],
+            n_obs[:, 0],
+            edgecolor="black",
+            align="center",
+            width=bin_size / 2.0,
+        )
+
+        ax0.grid(
+            which="minor"
+        )
+
+        ax1 = plt.subplot(
+            gs_plot[1],
+            sharex=ax0,
+        )
+
+        ax1.plot(
+            h_lag[:, 0],
+            gamma[:, 0],
+            "o",
+            markeredgecolor="black",
+            color="tab:blue",
+            label="Pooled experimental",
+            zorder=5,
+        )
+
+        if transform is None:
+            _plot_variogram_model_piecewise(
+                ax1,
+                xlag_fit,
+                gamma_pred,
+                params=params,
+                color="k",
+                lw=2.0,
+                ls="-",
+                label=(
+                    r"Model, $R^2$ (WLS|OLS) = "
+                    r"%.2f|%.2f"
+                    % (r2_wls, r2_ols)
+                ),
+                zorder=4,
+                show_zero_point=True,
+            )
+
+        else:
+            _plot_correlation_model_piecewise(
+                ax1,
+                xlag_fit,
+                gamma_pred,
+                params=params,
+                color="k",
+                lw=2.0,
+                ls="-",
+                label=(
+                    r"Model, $R^2$ (WLS|OLS) = "
+                    r"%.2f|%.2f"
+                    % (r2_wls, r2_ols)
+                ),
+                zorder=4,
+                show_zero_point=True,
+            )
+
+        plt.setp(
+            ax0.get_xticklabels(),
+            visible=False,
+        )
+
+        ax0.set_ylabel(
+            "Number of Lags, N"
+        )
+
+        ax0.set_ylim(
+            0,
+            max(n_obs[:, 0]),
+        )
+
+        ax1.set_xlim(
+            0,
+            float(
+                np.max(h_lag[:, 0])
+                + bin_size / 2.0
+            ),
+        )
+
+        ax1.set_xlabel(
+            "lag distance"
+        )
+
+        ax1.legend(
+            loc="upper left"
+            if transform is None
+            else "lower left"
+        )
+
+        ax1.set_xticks(
+            h_lag[:, 0]
+        )
+
+        num_ticks = len(
+            h_lag[:, 0]
+        )
+
+        if num_ticks <= 30:
+            step = 1
+        elif num_ticks <= 50:
+            step = 2
+        elif num_ticks <= 70:
+            step = 3
+        elif num_ticks <= 90:
+            step = 4
+        else:
+            step = max(
+                1,
+                num_ticks // 20,
+            )
+
+        for i, label in enumerate(
+            ax1.get_xticklabels()
+        ):
+            if i % step != 0:
+                label.set_visible(
+                    False
+                )
+
+        ax0.xaxis.grid(
+            True,
+            which="major",
+            linestyle="--",
+        )
+
+        ax1.xaxis.grid(
+            True,
+            which="major",
+            linestyle="--",
+        )
+
+        if transform is None:
+            y_all = np.concatenate([
+                np.asarray(
+                    gamma[:, 0],
+                    dtype=float,
+                ),
+                np.asarray(
+                    gamma_pred,
+                    dtype=float,
+                ),
+            ])
+
+            y_all = y_all[
+                np.isfinite(y_all)
+            ]
+
+            ymax = (
+                np.nanmax(y_all)
+                if y_all.size
+                else 1.0
+            )
+
+            ax1.set_ylim(
+                0,
+                ymax + 0.075,
+            )
+
+            ax1.set_ylabel(
+                r"Semivariance, $\gamma$ (%s)"
+                % estimator_type
+            )
+
+        else:
+            ax1.set_yticks([
+                -1.00,
+                -0.75,
+                -0.50,
+                -0.25,
+                0.00,
+                0.25,
+                0.50,
+                0.75,
+                1.00,
+            ])
+
+            ax1.set_ylim(
+                -1,
+                1,
+            )
+
+            ax1.set_ylabel(
+                r"Correlation, $\rho$"
+            )
+
+        plt.subplots_adjust(
+            hspace=0.0
+        )
+
+        if plot_path is not None:
+            fig.savefig(
+                plot_path,
+                dpi=200,
+                bbox_inches="tight",
+            )
+
+            plt.close(
+                fig
+            )
+
+        else:
+            plt.show()
+            plt.close(
+                fig
+            )
+
+    return (
+        h_lag,
+        n_obs,
+        gamma,
+        params,
+        r2_wls,
+        r2_ols,
+    )
 
 # Grouped variogram fitting
 def variofitmulti(
@@ -2182,6 +3216,8 @@ def variofitmulti(
     max_neighbors=None,
     transform=None,
     lag_repr="center",
+    query_chunk_size=512,
+    on_error="raise",
 ):
     """
     Fit an experimental variogram separately for each group in a table.
@@ -2254,12 +3290,17 @@ def variofitmulti(
     show_progress : bool, default True
         If True, wrap the group loop in a tqdm progress bar.
     balltree_leaf_size : int, default 40
-        Passed to `variofit`. Leaf size for the BallTree used to generate pairs
-        for 'geographic', 'geographical', 'cartesian', and 'euclidean' distances.
+        Passed to `variofit`. Leaf size for the BallTree used for every supported
+        distance type, including the unit-circle representation of angular lags.
     max_neighbors : int or None, default None
-        Passed to `variofit`. If not None, limits the number of neighbours per
-        point when using the BallTree. This can reduce computation for very
-        large groups at the cost of an approximate variogram.
+        Passed to `variofit`. If None, all unique pairs within `max_distance`
+        are retained. A positive integer caps the nearest forward neighbours
+        retained per source observation, producing an approximate result that
+        can depend on row ordering.
+    query_chunk_size : int, default 512
+        Passed to `variofit`. Number of source observations submitted to each
+        BallTree radius query within a group. This controls temporary query
+        memory only and does not change pair membership.
     transform : {None, 'correlation'}, default None
         Output transform applied after fitting.
 
@@ -2279,6 +3320,10 @@ def variofitmulti(
         Representative lag attached to each equal-width bin. This controls the
         x-axis used in the returned wide lag tables and in the per-group fitting,
         but does not change bin membership.
+    on_error : {'raise', 'skip'}, default 'raise'
+        Behaviour when fitting an individual group fails. 'raise' propagates the
+        error with the group identifier; 'skip' issues a RuntimeWarning and
+        continues fitting the remaining groups.
     Returns
     -------
     summary : pandas.DataFrame
@@ -2300,6 +3345,9 @@ def variofitmulti(
     """
 
     _validate_transform(transform)
+
+    if on_error not in ("raise", "skip"):
+        raise ValueError("on_error must be 'raise' or 'skip'.")
 
     font_size = 12
     results = {}
@@ -2371,25 +3419,40 @@ def variofitmulti(
             )
 
         # call variofit main function
-        res = variofit(
-            values=vals,
-            coordinates=coords,
-            distance_type=distance_type_pass,
-            max_distance=max_distance,
-            bin_size=bin_size,
-            estimator_type=estimator_type,
-            model_type=model_type,
-            weight_fn=weight_fn,
-            weight_params=weight_params,
-            xmax_factor=xmax_factor,
-            fix_nugget=fix_nugget,
-            fix_sill=fix_sill,
-            plot=plot_single,
-            balltree_leaf_size=balltree_leaf_size,
-            max_neighbors=max_neighbors,
-            transform=transform,
-            lag_repr=lag_repr,
-        )
+        try:
+            res = variofit(
+                values=vals,
+                coordinates=coords,
+                distance_type=distance_type_pass,
+                max_distance=max_distance,
+                bin_size=bin_size,
+                estimator_type=estimator_type,
+                model_type=model_type,
+                weight_fn=weight_fn,
+                weight_params=weight_params,
+                xmax_factor=xmax_factor,
+                fix_nugget=fix_nugget,
+                fix_sill=fix_sill,
+                plot=plot_single,
+                balltree_leaf_size=balltree_leaf_size,
+                max_neighbors=max_neighbors,
+                query_chunk_size=query_chunk_size,
+                transform=transform,
+                lag_repr=lag_repr,
+            )
+
+        except RuntimeError as exc:
+            msg = (
+                f"Variogram fit failed for {index_col}={gid!r}, "
+                f"values_col={values_col!r}, n={len(vals)}, "
+                f"model_type={model_type!r}: {exc}"
+            )
+
+            if on_error == "raise":
+                raise RuntimeError(msg) from exc
+
+            warnings.warn(msg, RuntimeWarning)
+            continue
 
         h_lag, n_obs, gamma, params, r2_wls, r2_ols = res
 
@@ -2549,7 +3612,7 @@ def variofitmulti(
             plt.close(fig)
         else:
             plt.show()
-
+            plt.close(fig)
     return summary, df_n_obs, df_gamma, results
 
 # Cross-variogram fitting and helper functions
@@ -2848,6 +3911,533 @@ def _binned_cross_semivariogram_from_pairs(
         gamma_full[keep].reshape(-1, 1),
     )
 
+def _stream_matheron_variogram_matrix(
+    values,
+    coordinates,
+    distance_type,
+    max_distance,
+    bin_size,
+    lag_repr="center",
+    balltree_leaf_size=40,
+    max_neighbors=None,
+    query_chunk_size=512,
+):
+    """
+    Compute all auto- and cross-Matheron semivariograms in one streamed pass.
+
+    For a vector of variables at each observation, define the increment vector
+    for spatial pair ``q = (i, j)`` as
+
+        delta_q = Z_i - Z_j.
+
+    For variables ``a`` and ``b`` in lag bin ``k``, let
+    ``P_{k,ab}`` denote the unique spatial pairs for which both corresponding
+    increments are finite. Each matrix component is then
+
+        Gamma[k, a, b]
+            = [1 / (2 N[k, a, b])]
+              * sum_{q in P_{k,ab}} delta[q, a] * delta[q, b],
+
+    where ``N[k, a, b] = len(P_{k,ab})``. Consequently, different matrix
+    components may have different counts when the variables contain different
+    missing-value patterns.
+
+    Diagonal entries are ordinary Matheron semivariograms and off-diagonal
+    entries are Matheron cross-semivariograms.
+
+    Pair chunks are consumed immediately and discarded. The complete arrays of
+    pair distances and increments are therefore never stored, making this the
+    appropriate path for large `multicrossvariofit` datasets.
+
+    Parameters
+    ----------
+    values : array_like, shape (n, p) or (n,)
+        Values for `p` variables at `n` common coordinates. A one-dimensional
+        input is treated as one variable.
+    coordinates : array_like
+        Coordinates interpreted according to `distance_type`.
+    distance_type : {'geographic', 'geographical', 'cartesian',
+                     'euclidean', 'angular'}
+        Lag metric used to identify pairs.
+    max_distance : float
+        Maximum lag included in the experimental semivariograms.
+    bin_size : float
+        Equal lag-bin width. Candidate search uses
+        ``max_distance + 0.5 * bin_size`` and final membership uses
+        `max_distance`.
+    lag_repr : {'center', 'edge', 'upper'}, default 'center'
+        Representative lag assigned to each bin.
+    balltree_leaf_size : int, default 40
+        BallTree leaf size.
+    max_neighbors : int or None, default None
+        Optional nearest-forward-neighbour cap applied per source observation.
+        If None, all unique pairs within `max_distance` are retained. A positive
+        value produces an approximation that can depend on observation ordering.
+    query_chunk_size : int, default 512
+        Number of source observations queried at a time. This is the principal
+        peak-memory control for the neighbour search.
+
+    Returns
+    -------
+    h_full : ndarray, shape (n_bins,)
+        Representative lag value for every bin.
+    counts : ndarray of int64, shape (n_bins, p, p)
+        Number of unique spatial pairs with finite increments for both variables
+        contributing to each auto/cross component in each lag bin.
+    gamma : ndarray, shape (n_bins, p, p)
+        Experimental Matheron auto/cross-semivariogram matrix for each bin.
+        Entries with zero contributing pairs are NaN.
+
+    Notes
+    -----
+    The accumulator uses float64 sums and int64 counts. Peak memory is governed
+    primarily by one neighbour-query chunk and one increment matrix of shape
+    ``(pairs_in_chunk, p)``, rather than by the total number of retained pairs.
+    """
+    values = np.asarray(values, dtype=float)
+    if values.ndim == 1:
+        values = values.reshape(-1, 1)
+
+    if values.ndim != 2:
+        raise ValueError("values must have shape (n,) or (n, p).")
+
+    coords = np.asarray(coordinates, dtype=float)
+    if values.shape[0] != coords.shape[0]:
+        raise ValueError(
+            "values and coordinates must contain the same number of rows."
+        )
+
+    nmax = int(np.ceil(float(max_distance) / float(bin_size)))
+    if nmax <= 0:
+        raise ValueError("max_distance / bin_size must be > 0.")
+
+    n_variables = values.shape[1]
+    h_full = _make_lag_axis(nmax, bin_size, lag_repr=lag_repr)
+
+    cross_sum = np.zeros(
+        (nmax, n_variables, n_variables), dtype=np.float64
+    )
+    counts = np.zeros(
+        (nmax, n_variables, n_variables), dtype=np.int64
+    )
+
+    n_pair_chunks = 0
+
+    for i_idx, j_idx, distances in _iter_unique_balltree_pairs(
+        coords,
+        distance_type,
+        max_distance,
+        bin_size,
+        balltree_leaf_size=balltree_leaf_size,
+        max_neighbors=max_neighbors,
+        query_chunk_size=query_chunk_size,
+    ):
+        n_pair_chunks += 1
+
+        bin_idx = np.floor(distances / float(bin_size)).astype(np.int64)
+        bin_idx = np.minimum(bin_idx, nmax - 1)
+
+        increments = values[i_idx, :] - values[j_idx, :]
+
+        for k in np.unique(bin_idx):
+            increment_k = increments[bin_idx == k, :]
+            valid = np.isfinite(increment_k)
+
+            if not np.any(valid):
+                continue
+
+            increment_zeroed = np.where(valid, increment_k, 0.0)
+            valid_int = valid.astype(np.int64, copy=False)
+
+            cross_sum[k] += 0.5 * (
+                increment_zeroed.T @ increment_zeroed
+            )
+            counts[k] += valid_int.T @ valid_int
+
+    if n_pair_chunks == 0:
+        raise ValueError(
+            "No unique neighbour pairs were found within max_distance."
+        )
+
+    gamma = np.full(
+        (nmax, n_variables, n_variables), np.nan, dtype=float
+    )
+    np.divide(cross_sum, counts, out=gamma, where=counts > 0)
+
+    return h_full, counts, gamma
+
+def _fit_variogram_from_binned_data(
+    h_lag,
+    n_obs,
+    gamma,
+    model_type,
+    weight_fn=None,
+    weight_params=None,
+    xmax_factor=2.0,
+    fix_nugget=True,
+    fix_sill=False,
+    is_cross=False,
+    allow_negative_sill=False,
+    transform=None,
+    plot=False,
+    plot_title=None,
+    max_distance=None,
+    bin_size=None,
+):
+    """
+    Fit one variogram model to already-aggregated experimental lag bins.
+
+    This helper separates model fitting from pair construction. It is used by
+    the streaming cross- and matrix-variogram routines so that each component
+    can be fitted from the small arrays of bin locations, counts and
+    semivariances produced by `_stream_matheron_variogram_matrix`.
+
+    Parameters
+    ----------
+    h_lag : array_like
+        Representative lag values for all or selected bins.
+    n_obs : array_like
+        Pair counts associated with `h_lag`.
+    gamma : array_like
+        Experimental auto- or cross-semivariance ordinates.
+    model_type : str
+        Name of a model in `VARIOGRAM_MODELS`.
+    weight_fn : str or None, default None
+        Bin-weighting scheme accepted by `compute_distance_weights`. ``None``
+        and ``'ols'`` use equal bin weights.
+    weight_params : sequence, dict, or None, default None
+        Parameters for the selected weight rule. When omitted for a weighted
+        fit, the default is ``b = 0.25 * max(h)`` and ``alpha = 1``.
+    xmax_factor : float, default 2.0
+        Upper-range multiplier passed to `make_init_and_bounds`.
+    fix_nugget : bool, default True
+        If True, constrain the nugget `b` to zero.
+    fix_sill : bool, default False
+        If True, use the same fixed-sill rules as `variofit` and
+        `crossvariofit`.
+    is_cross : bool, default False
+        If True, treat `gamma` as a cross-semivariogram and optionally relax the
+        partial-sill bounds.
+    allow_negative_sill : bool, default False
+        For cross terms, allow a negative fitted partial sill. Ignored for auto
+        terms.
+    transform : {None, 'correlation'}, default None
+        If ``'correlation'``, fit in semivariogram space and transform the
+        returned ordinates and parameter dictionary to the normalized
+        correlation form used elsewhere in the module.
+    plot : bool, default False
+        If True, show a two-panel count and fitted-model plot.
+    plot_title : str or None, default None
+        Optional title displayed on the count panel.
+    max_distance : float or None, default None
+        Requested maximum lag used to define the smooth plotting grid. If None,
+        the largest retained representative lag is used.
+    bin_size : float or None, default None
+        Bin width. When supplied, half a bin is added to the plotting limit and
+        used as the bar width scale.
+
+    Returns
+    -------
+    h_valid : ndarray, shape (k, 1)
+        Lag representatives for bins with finite ordinates and positive counts.
+    n_valid : ndarray, shape (k, 1)
+        Pair counts for the returned bins.
+    gamma_or_rho : ndarray, shape (k, 1)
+        Experimental semivariogram ordinates, or transformed correlation
+        ordinates when `transform='correlation'`.
+    params : dict
+        Fitted model parameters in semivariogram or normalized correlation form.
+    r2_wls : float
+        Weighted R-squared evaluated in the original semivariogram fitting space.
+    r2_ols : float
+        Ordinary R-squared evaluated in the original semivariogram fitting space.
+
+    Notes
+    -----
+    A cross-semivariogram with a non-positive fitted cross-sill cannot be
+    converted using the module's current ``1 - gamma / sill`` correlation
+    transform; the same validation used by `crossvariofit` is retained here.
+    """
+    _validate_transform(transform)
+
+    if model_type not in VARIOGRAM_MODELS:
+        raise ValueError(f"Invalid model_type: {model_type!r}.")
+
+    if is_cross and fix_sill and allow_negative_sill:
+        raise ValueError(
+            "fix_sill=True is incompatible with "
+            "allow_negative_sill=True for cross-variograms."
+        )
+
+    h = np.asarray(h_lag, dtype=float).ravel()
+    counts = np.asarray(n_obs, dtype=float).ravel()
+    g = np.asarray(gamma, dtype=float).ravel()
+
+    if not (h.shape == counts.shape == g.shape):
+        raise ValueError(
+            "h_lag, n_obs, and gamma must have matching shapes."
+        )
+
+    keep = (
+        np.isfinite(h)
+        & np.isfinite(counts)
+        & np.isfinite(g)
+        & (counts > 0.0)
+    )
+    h = h[keep]
+    counts = counts[keep]
+    g = g[keep]
+
+    if h.size == 0:
+        quantity = "cross-semivariance" if is_cross else "semivariance"
+        raise ValueError(
+            f"No valid lag bins with a defined experimental {quantity} were found."
+        )
+
+    if weight_fn is None or str(weight_fn).lower() == "ols":
+        weights = np.ones_like(h, dtype=float)
+    else:
+        if weight_params is None:
+            weight_params_fit = [0.25 * float(h.max()), 1.0]
+        elif isinstance(weight_params, dict):
+            weight_params_fit = [
+                weight_params.get("b", 0.25 * float(h.max())),
+                weight_params.get("alpha", 1.0),
+            ]
+        else:
+            weight_params_fit = list(weight_params)
+
+        weights = compute_distance_weights(
+            h,
+            counts,
+            weight_type=weight_fn,
+            weight_params=weight_params_fit,
+        )
+
+    model_fn = VARIOGRAM_MODELS[model_type]
+
+    if fix_sill and not fix_nugget:
+        x0_full, bounds_full = make_init_and_bounds(
+            model_type,
+            h,
+            g,
+            xmax_factor=xmax_factor,
+            fix_nugget=False,
+            fix_sill=False,
+        )
+        x0, bounds = _compress_init_bounds_fixed_total_sill(
+            model_type, x0_full, bounds_full
+        )
+
+        result = minimize(
+            fun=lambda theta: _objective_func_fixed_total_sill(
+                theta,
+                h,
+                g,
+                weights,
+                model_type,
+                model_fn,
+            ),
+            x0=x0,
+            bounds=bounds,
+        )
+
+        if not result.success:
+            raise RuntimeError(
+                f"Variogram-model optimization failed: {result.message}"
+            )
+
+        theta_hat = np.asarray(
+            _expand_theta_fixed_total_sill(model_type, result.x),
+            dtype=float,
+        )
+
+    else:
+        x0, bounds = make_init_and_bounds(
+            model_type,
+            h,
+            g,
+            xmax_factor=xmax_factor,
+            fix_nugget=fix_nugget,
+            fix_sill=fix_sill,
+        )
+
+        if is_cross:
+            x0, bounds = _adjust_bounds_for_cross(
+                model_type,
+                x0,
+                bounds,
+                g,
+                allow_negative_sill=allow_negative_sill,
+            )
+
+        result = minimize(
+            fun=lambda theta: objective_func(
+                theta, h, g, weights, model_fn
+            ),
+            x0=x0,
+            bounds=bounds,
+        )
+
+        if not result.success:
+            raise RuntimeError(
+                f"Variogram-model optimization failed: {result.message}"
+            )
+
+        theta_hat = np.asarray(result.x, dtype=float)
+
+    fitted_bins_raw = model_fn(h, *theta_hat)
+    r2_wls = r2_score_weighted(g, fitted_bins_raw, w=weights)
+    r2_ols = r2_score_weighted(g, fitted_bins_raw, w=None)
+
+    params_raw = pack_params(model_type, theta_hat)
+
+    if max_distance is None:
+        x_max = float(np.max(h))
+    else:
+        x_max = float(max_distance)
+
+    if bin_size is not None:
+        x_max += 0.5 * float(bin_size)
+
+    xfit = np.linspace(0.0, x_max, 1000)
+    fitted_curve_raw = model_fn(xfit, *theta_hat)
+
+    if transform is None:
+        values_out = g.reshape(-1, 1)
+        params = params_raw
+        fitted_curve = fitted_curve_raw
+
+    else:
+        sill = (
+            float(params_raw.get("c0", np.nan))
+            + float(params_raw.get("b", 0.0))
+        )
+
+        if not np.isfinite(sill) or sill <= 0.0:
+            sill_name = "cross-sill" if is_cross else "sill"
+            raise ValueError(
+                "transform='correlation' requires a positive fitted "
+                f"{sill_name} (c0 + b > 0)."
+            )
+
+        params = _pack_corr_params_from_vario(model_type, params_raw)
+        values_out = _gamma_to_correlation(g, sill).reshape(-1, 1)
+        fitted_curve = _evaluate_model_from_params(
+            model_type,
+            xfit,
+            params,
+            transform="correlation",
+        )
+
+    h_out = h.reshape(-1, 1)
+    counts_out = counts.reshape(-1, 1)
+
+    if plot:
+        fig = plt.figure(figsize=(12, 7), dpi=200)
+        gs_plot = gridspec.GridSpec(2, 1, height_ratios=[1, 3])
+
+        ax0 = plt.subplot(gs_plot[0])
+        bar_width = (
+            0.5 * float(bin_size) if bin_size is not None else None
+        )
+        ax0.bar(
+            h,
+            counts,
+            edgecolor="black",
+            align="center",
+            width=bar_width,
+        )
+        ax0.set_ylabel("Number of Lags, N")
+        ax0.set_ylim(0.0, float(np.nanmax(counts)))
+
+        if plot_title is not None:
+            ax0.set_title(str(plot_title))
+
+        ax1 = plt.subplot(gs_plot[1], sharex=ax0)
+        point_label = "Cross Experimental" if is_cross else "Experimental"
+        ax1.plot(
+            h,
+            values_out[:, 0],
+            "o",
+            markeredgecolor="black",
+            label=point_label,
+            zorder=5,
+        )
+
+        model_label = (
+            r"Model, $R^2$ (WLS|OLS) = %.2f|%.2f"
+            % (r2_wls, r2_ols)
+        )
+
+        if transform is None:
+            _plot_variogram_model_piecewise(
+                ax1,
+                xfit,
+                fitted_curve,
+                params=params,
+                color="k",
+                lw=2.0,
+                ls="-",
+                label=model_label,
+                zorder=4,
+                show_zero_point=True,
+            )
+            _set_ylim_from_points_and_fit(
+                ax1,
+                values_out[:, 0],
+                fitted_curve,
+                allow_negative=(is_cross and allow_negative_sill),
+            )
+            ax1.set_ylabel(
+                r"Cross-semivariance, $\gamma_{12}$"
+                if is_cross
+                else r"Semivariance, $\gamma$"
+            )
+            ax1.legend(loc="upper left")
+
+        else:
+            _plot_correlation_model_piecewise(
+                ax1,
+                xfit,
+                fitted_curve,
+                params=params,
+                color="k",
+                lw=2.0,
+                ls="-",
+                label=model_label,
+                zorder=4,
+                show_zero_point=True,
+            )
+            ax1.set_ylim(-1.0, 1.0)
+            ax1.set_yticks(
+                [-1.0, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0]
+            )
+            ax1.set_ylabel(
+                r"Cross-correlation, $\rho_{12}$"
+                if is_cross
+                else r"Correlation, $\rho$"
+            )
+            ax1.legend(loc="lower left")
+
+        ax1.set_xlim(0.0, x_max)
+        ax1.set_xlabel("lag distance")
+        ax0.xaxis.grid(True, which="major", linestyle="--")
+        ax1.xaxis.grid(True, which="major", linestyle="--")
+        plt.setp(ax0.get_xticklabels(), visible=False)
+        plt.subplots_adjust(hspace=0.0)
+        plt.show()
+        plt.close(fig)
+
+    return (
+        h_out,
+        counts_out,
+        values_out,
+        params,
+        float(r2_wls),
+        float(r2_ols),
+    )
+
 def crossvariofit(
     values1,
     values2,
@@ -2868,403 +4458,141 @@ def crossvariofit(
     max_neighbors=None,
     transform=None,
     lag_repr="center",
+    query_chunk_size=512,
 ):
     """
-    Compute an experimental cross-semivariogram and fit the chosen model.
+    Compute and fit a memory-efficient Matheron cross-semivariogram.
 
-    This follows the same workflow as `variofit`, but replaces the auto-semivariogram
-    estimator with the classical cross-semivariogram estimator
+    Spatial pairs are queried in chunks and accumulated directly into lag bins.
+    The complete arrays of pair distances and paired increments are never
+    materialized. The experimental estimator is
 
-        γ12(h) = 0.5 * mean[(z1_i - z1_j) (z2_i - z2_j)].
-
-    When `transform="correlation"`, the fitted cross-semivariogram is normalised in
-    the same way as the diagonal case, i.e.
-
-        ρ12(h) = 1 - γ12(h) / C12(0).
-
-    Unlike `variofit`, this function does not currently implement bootstrap
-    resampling.
+        gamma_12(h) = 0.5 * mean[
+            (z1_i - z1_j) * (z2_i - z2_j)
+        ].
 
     Parameters
     ----------
     values1, values2 : array_like, shape (n,)
-        Two variables measured at the same coordinates.
-    coordinates : array_like, shape (n, d)
-        Same rule-set as `variofit`.
-    distance_type, max_distance, bin_size, model_type, weight_fn, weight_params,
-    xmax_factor, fix_nugget, fix_sill
-        Same meaning as in `variofit`.
+        Two variables observed at the same coordinates.
+    coordinates : array_like
+        Coordinates interpreted according to `distance_type`.
+    distance_type : {'geographic', 'geographical', 'cartesian',
+                     'euclidean', 'angular'}
+        Lag metric used to identify unique ``i < j`` pairs.
+    max_distance : float
+        Maximum lag retained in the experimental cross-semivariogram.
+    bin_size : float
+        Lag-bin width. The neighbour search retains the existing
+        ``max_distance + 0.5 * bin_size`` candidate radius.
     estimator_type : str
-        For cross-variograms, only 'Matheron' is supported.
+        Must be ``'Matheron'``. Other estimators are not defined by this cross
+        implementation.
+    model_type : str
+        Variogram model name present in `VARIOGRAM_MODELS`.
+    weight_fn : {None, 'ols', 'inverse-linear weighting',
+                 'inverse-linear squared weighting', 'exponential weighting',
+                 'powered weighting', 'linear weighting'}, default None
+        Lag-bin weighting scheme used for model fitting. None or ``'ols'``
+        assigns equal weight to each valid bin.
+    weight_params : sequence, dict, or None, default None
+        Parameters for `weight_fn`. A sequence is interpreted as
+        ``[b, alpha]`` and a dictionary may contain ``{'b', 'alpha'}``.
+        When omitted for a weighted fit, ``b`` defaults to
+        ``0.25 * max(h)`` and ``alpha`` defaults to 1.
+    xmax_factor : float, default 2.0
+        Range-bound multiplier used during model fitting.
+    fix_nugget : bool, default True
+        If True, constrain the nugget to zero.
+    fix_sill : bool, default False
+        If True, apply the existing fixed-sill fitting logic.
     allow_negative_sill : bool, default True
-        If True, relaxes the c0 bounds to allow negative cross-sill.
+        If True, allow negative cross-partial-sill values.
     plot : bool, default False
-        If True, makes a two-panel plot (counts + cross-semivariogram fit).
+        If True, plot counts, experimental ordinates and the fitted model.
     balltree_leaf_size : int, default 40
-        Leaf size for BallTree (used for 'geographic', 'cartesian', 'euclidean').
+        BallTree leaf size.
     max_neighbors : int or None, default None
-        If not None, limits the number of neighbours per point when using BallTree.
+        Maximum number of nearest forward neighbours retained per source
+        observation. If None, all unique pairs within `max_distance` are used.
+        A positive integer produces an approximate result that may depend on
+        row ordering.
     transform : {None, 'correlation'}, default None
-        Optional output transform applied after fitting.
-
-        - None:
-            Return the fitted cross-semivariogram.
-        - 'correlation':
-            Return the normalized cross-correlation form
-                rho12(h) = 1 - gamma12(h) / C12(0),
-            using the fitted zero-lag cross-covariance C12(0) = c0 + b.
+        Optional post-fit correlation transform.
     lag_repr : {'center', 'edge', 'upper'}, default 'center'
-        Representative lag attached to each equal-width bin:
-        - 'center': midpoint of [k*bin_size, (k+1)*bin_size)
-        - 'edge'/'upper': upper edge of [k*bin_size, (k+1)*bin_size)
+        Representative lag assigned to each bin.
+    query_chunk_size : int, default 512
+        Number of source observations submitted to each radius query. Lower
+        values reduce peak memory for dense spatial networks.
 
-        This affects the x-values used for plotting, weighting, and fitting, but
-        does not change which pairs fall into each bin.
     Returns
     -------
-    h_lag, n_obs, gamma12, params, r2_wls, r2_ols
-        Same tuple structure as `variofit`, with `h_lag` giving the representative
-        lag values of the non-empty bins according to `lag_repr`.
-    """
+    h_lag : ndarray, shape (k, 1)
+        Representative lags of valid bins.
+    n_obs : ndarray, shape (k, 1)
+        Pair counts in the valid bins.
+    gamma_or_rho : ndarray, shape (k, 1)
+        Experimental cross-semivariogram, or transformed cross-correlation.
+    params : dict
+        Fitted model parameters.
+    r2_wls, r2_ols : float
+        Weighted and ordinary R-squared values evaluated in semivariogram space.
 
+    Notes
+    -----
+    `query_chunk_size` changes only how the neighbour search is partitioned.
+    It does not change pair membership. With `max_neighbors=None`, every unique
+    pair satisfying ``i < j`` and ``distance <= max_distance`` is retained.
+
+    Experimental ordinates and model fitting remain in cross-semivariogram
+    space. When `transform='correlation'`, only the returned ordinates and
+    parameter representation are transformed; the reported R-squared values
+    remain those calculated in cross-semivariogram space.
+    """
     _validate_transform(transform)
 
-    distance_type = str(distance_type).lower().strip()
-    if distance_type == "geographical":
-        distance_type = "geographic"
+    if estimator_type != "Matheron":
+        raise ValueError(
+            "For cross-variograms, only 'Matheron' is currently supported."
+        )
 
-    values1 = np.asarray(values1, float)
-    values2 = np.asarray(values2, float)
-    coords  = np.asarray(coordinates, float)
+    values1 = np.asarray(values1, dtype=float).ravel()
+    values2 = np.asarray(values2, dtype=float).ravel()
 
     if values1.shape != values2.shape:
-        raise ValueError("values1 and values2 must have the same shape")
+        raise ValueError("values1 and values2 must have the same shape.")
 
-    # estimator: cross version only supports Matheron
-    if estimator_type != "Matheron":
-        raise ValueError("For cross-variograms, only 'Matheron' is currently supported.")
-
-    # model function from registry
-    if model_type not in VARIOGRAM_MODELS:
-        raise ValueError("Invalid Model: must be one of %s" % list(VARIOGRAM_MODELS.keys()))
-    semivariomodel_fn = VARIOGRAM_MODELS[model_type]
-
-    if fix_sill and allow_negative_sill:
-        raise ValueError(
-            "fix_sill=True is incompatible with allow_negative_sill=True for cross-variograms."
+    h_full, count_matrices, gamma_matrices = (
+        _stream_matheron_variogram_matrix(
+            np.column_stack([values1, values2]),
+            coordinates,
+            distance_type,
+            max_distance,
+            bin_size,
+            lag_repr=lag_repr,
+            balltree_leaf_size=balltree_leaf_size,
+            max_neighbors=max_neighbors,
+            query_chunk_size=query_chunk_size,
         )
+    )
 
-    n = len(values1)
-    if n < 2:
-        raise ValueError("Need at least 2 points to compute a cross-variogram.")
-
-    # number of bins
-    nmax = int(np.ceil(float(max_distance) / float(bin_size)))
-    if nmax <= 0:
-        raise ValueError("max_distance / bin_size must be > 0.")
-
-    dt = str(distance_type).lower().strip()
-    if dt == "geographical":
-        dt = "geographic"
-
-    # ------------------------------------------------------------------
-    # Case 1: ANGULAR -> keep existing dense logic via _compute_distance_and_ratio
-    # ------------------------------------------------------------------
-    if dt == "angular":
-        distance_full, _ = _compute_distance_and_ratio(coords, "angular", bin_size)
-
-        iu, ju = np.triu_indices(n, k=1)
-        d = distance_full[iu, ju]
-        dz1 = values1[iu] - values1[ju]
-        dz2 = values2[iu] - values2[ju]
-
-        _, _, _, h_lag, n_obs, gamma = _binned_cross_semivariogram_from_pairs(
-            d, dz1, dz2, bin_size, max_distance, lag_repr=lag_repr
-        )
-
-    # ------------------------------------------------------------------
-    # Case 2: geographic / cartesian / euclidean -> BallTree radius search
-    # ------------------------------------------------------------------
-    else:
-        # Build neighbour list with BallTree
-        EARTH_RAD = 6371.227  # km
-        d_list   = []
-        dz1_list = []
-        dz2_list = []
-
-        if dt == "geographic":
-            # coords[:,0] = lat (deg), coords[:,1] = lon (deg)
-            lat_deg = coords[:, 0]
-            lon_deg = coords[:, 1]
-            lat_rad = np.deg2rad(lat_deg)
-            lon_rad = np.deg2rad(lon_deg)
-            pts = np.column_stack([lat_rad, lon_rad])
-
-            tree = BallTree(pts, metric="haversine", leaf_size=balltree_leaf_size)
-            radius = (float(max_distance) + 0.5 * float(bin_size)) / EARTH_RAD  # radians
-
-            ind_list, dist_list = tree.query_radius(
-                pts, r=radius, return_distance=True, sort_results=True
-            )
-
-            for i in range(n):
-                inds = ind_list[i]
-                dists_rad = dist_list[i]
-                mask = inds > i  # j > i, no self-pairs
-                if not np.any(mask):
-                    continue
-
-                js = inds[mask]
-                d_ij = dists_rad[mask] * EARTH_RAD  # back to km
-
-                if max_neighbors is not None and max_neighbors > 0:
-                    js = js[:max_neighbors]
-                    d_ij = d_ij[:max_neighbors]
-
-                d_list.append(d_ij)
-                dz1_list.append(values1[i] - values1[js])
-                dz2_list.append(values2[i] - values2[js])
-
-        elif dt in ("cartesian", "euclidean"):
-            pts = coords
-            tree = BallTree(pts, metric="euclidean", leaf_size=balltree_leaf_size)
-            radius = float(max_distance) + 0.5 * float(bin_size)
-
-            ind_list, dist_list = tree.query_radius(
-                pts, r=radius, return_distance=True, sort_results=True
-            )
-
-            for i in range(n):
-                inds = ind_list[i]
-                dists = dist_list[i]
-                mask = inds > i
-                if not np.any(mask):
-                    continue
-
-                js = inds[mask]
-                d_ij = dists[mask]
-
-                if max_neighbors is not None and max_neighbors > 0:
-                    js = js[:max_neighbors]
-                    d_ij = d_ij[:max_neighbors]
-
-                d_list.append(d_ij)
-                dz1_list.append(values1[i] - values1[js])
-                dz2_list.append(values2[i] - values2[js])
-
-        else:
-            raise ValueError(
-                "Invalid distance_type for crossvariofit: choose 'geographic', "
-                "'cartesian', 'euclidean', or 'angular'"
-            )
-
-        if not d_list:
-            raise ValueError("No neighbour pairs found within the specified max_distance.")
-
-        d   = np.concatenate(d_list)
-        dz1 = np.concatenate(dz1_list)
-        dz2 = np.concatenate(dz2_list)
-
-        # Binning
-        _, _, _, h_lag, n_obs, gamma = _binned_cross_semivariogram_from_pairs(
-            d, dz1, dz2, bin_size, max_distance, lag_repr=lag_repr
-        )
-
-    h = h_lag.ravel()
-    g = gamma.ravel()
-    m = n_obs.ravel()
-
-    # Guard against the case where no valid lag bins remain after filtering.
-    if h.size == 0:
-        raise ValueError(
-            "No valid lag bins with a defined experimental cross-semivariance were found. "
-            "Check the data, bin_size, max_distance, and the available pair structure."
-        )
-
-    # Build lag-bin weights
-    if weight_fn is None or str(weight_fn).lower() == "ols":
-        weights = np.ones_like(h, dtype=float)
-    else:
-        if weight_params is None:
-            # Default consistent with your doc intent: b=0.25*max(h), alpha=1.0
-            weight_params = [0.25 * float(h.max()), 1.0]
-        elif isinstance(weight_params, dict):
-            b = weight_params.get("b", 0.25 * float(h.max()) if h.size else 1.0)
-            alpha = weight_params.get("alpha", 1.0)
-            weight_params = [b, alpha]
-
-        weights = compute_distance_weights(
-            h, m, weight_type=weight_fn, weight_params=weight_params
-        )
-
-    # Build initial values and bounds; relax c0 bounds for cross terms if needed.
-    if fix_sill and not fix_nugget:
-        # Enforce total sill = 1, so c0 = 1 - b
-        x0_full, bounds_full = make_init_and_bounds(
-            model_type, h, g, xmax_factor=xmax_factor, fix_nugget=False, fix_sill=False
-        )
-        x0, bounds = _compress_init_bounds_fixed_total_sill(model_type, x0_full, bounds_full)
-
-        res = minimize(
-            fun=lambda th: _objective_func_fixed_total_sill(
-                th, h, g, weights, model_type, semivariomodel_fn
-            ),
-            x0=x0,
-            bounds=bounds,
-        )
-        if not res.success:
-            raise RuntimeError(f"Cross-variogram-model optimization failed: {res.message}")
-        theta_hat = np.asarray(_expand_theta_fixed_total_sill(model_type, res.x), float)
-
-    else:
-
-        x0, bounds = make_init_and_bounds(
-            model_type, h, g, xmax_factor=xmax_factor, fix_nugget=fix_nugget, fix_sill=fix_sill
-        )
-        x0, bounds = _adjust_bounds_for_cross(
-            model_type, x0, bounds, g, allow_negative_sill=allow_negative_sill
-        )
-
-        res = minimize(
-            fun=lambda th: objective_func(th, h, g, weights, semivariomodel_fn),
-            x0=x0,
-            bounds=bounds
-        )
-        if not res.success:
-            raise RuntimeError(f"Cross-variogram-model optimization failed: {res.message}")
-        theta_hat = np.asarray(res.x, float)
-
-    # raw semivariogram-space fit diagnostics
-    g_fit_bins_raw = semivariomodel_fn(h, *theta_hat)
-    r2_wls = r2_score_weighted(g, g_fit_bins_raw, w=weights)
-    r2_ols = r2_score_weighted(g, g_fit_bins_raw, w=None)
-
-    params_raw = pack_params(model_type, theta_hat)
-    xlag_fit = np.linspace(0.0, float(max_distance + bin_size / 2.0), 1000)
-    gamma_pred_raw = semivariomodel_fn(xlag_fit, *theta_hat)
-
-    if transform is None:
-        gamma = np.asarray(gamma, float)
-        params = params_raw
-        g_fit_bins = g_fit_bins_raw
-        gamma_pred = gamma_pred_raw
-
-    elif transform == "correlation":
-        sill = float(params_raw.get("c0", np.nan)) + float(params_raw.get("b", 0.0))
-        if not np.isfinite(sill) or sill <= 0.0:
-            raise ValueError(
-                "transform='correlation' requires a positive fitted cross-sill "
-                "(c0 + b > 0). The fitted cross-semivariogram returned c0 + b <= 0, "
-                "so the normalized cross-correlation transform is not defined."
-            )
-
-        params = _pack_corr_params_from_vario(model_type, params_raw)
-
-        gamma = _gamma_to_correlation(
-            np.asarray(gamma[:, 0], float),
-            sill
-        ).reshape(-1, 1)
-
-        g_fit_bins = _evaluate_model_from_params(
-            model_type, h, params, transform="correlation"
-        )
-        gamma_pred = _evaluate_model_from_params(
-            model_type, xlag_fit, params, transform="correlation"
-        )
-
-    if plot:
-        fig = plt.figure(figsize=(12, 7), dpi=200)
-        gs_plot = gridspec.GridSpec(2, 1, height_ratios=[1, 3])
-
-        ax0 = plt.subplot(gs_plot[0])
-        ax0.bar(h_lag[:, 0], n_obs[:, 0], edgecolor='black', align='center', width=bin_size / 2)
-        ax0.grid(which='minor')
-
-        ax1 = plt.subplot(gs_plot[1], sharex=ax0)
-        ax1.plot(
-            h_lag[:, 0], gamma[:, 0],
-            'o', markeredgecolor='black',
-            label='Cross Experimental', zorder=5
-        )
-
-        if transform is None:
-            _plot_variogram_model_piecewise(
-                ax1,
-                xlag_fit,
-                gamma_pred,
-                params=params,
-                color='k',
-                lw=2.0,
-                ls='-',
-                label=r'Model, $R^2$ (WLS|OLS) = %.2f|%.2f' % (r2_wls, r2_ols),
-                zorder=4,
-                show_zero_point=True
-            )
-        else:
-            _plot_correlation_model_piecewise(
-                ax1,
-                xlag_fit,
-                gamma_pred,
-                params=params,
-                color='k',
-                lw=2.0,
-                ls='-',
-                label=r'Model, $R^2$ (WLS|OLS) = %.2f|%.2f' % (r2_wls, r2_ols),
-                zorder=4,
-                show_zero_point=True
-            )
-
-        plt.setp(ax0.get_xticklabels(), visible=False)
-
-        if transform is None:
-            yticks = ax1.yaxis.get_major_ticks()
-            if len(yticks) > 0:
-                yticks[-1].label1.set_visible(False)
-
-        ax0.set_ylabel('Number of Lags, N')
-        ax0.set_ylim(0, np.nanmax(n_obs[:, 0]) if n_obs.size else 1)
-
-        ax1.set_xlim(0, float(max_distance + bin_size / 2.0))
-
-        if transform is None:
-            _set_ylim_from_points_and_fit(ax1, gamma[:, 0], gamma_pred, allow_negative=allow_negative_sill)
-            ax1.set_ylabel(r'Cross-semivariance, $\gamma_{12}$')
-            ax1.legend(loc='upper left')
-
-        else:
-            ax0.set_ylabel("Number of Lags, N", labelpad=22)
-            ax1.set_yticks([-1.00, -0.75, -0.50, -0.25, 0.00, 0.25, 0.50, 0.75, 1.00])
-            ax1.set_ylim(-1.0, 1.0)
-            ax1.set_ylabel(r'Cross-correlation, $\rho_{12}$')
-            ax1.legend(loc='lower left')
-
-        ax1.set_xlabel('lag distance')
-        ax1.set_xticks(h_lag[:, 0])
-
-        num_ticks = len(h_lag[:, 0])
-
-        if num_ticks <= 30:
-            step = 1
-        elif num_ticks <= 50:
-            step = 2
-        elif num_ticks <= 70:
-            step = 3
-        elif num_ticks <= 90:
-            step = 4
-        else:
-            step = max(1, num_ticks // 20)
-
-        for i, label in enumerate(ax1.get_xticklabels()):
-            if i % step != 0:
-                label.set_visible(False)
-
-        ax0.xaxis.grid(True, which='major', linestyle='--')
-        ax1.xaxis.grid(True, which='major', linestyle='--')
-
-        plt.subplots_adjust(hspace=.0)
-        plt.show(fig)
-
-    return h_lag, n_obs, gamma, params, r2_wls, r2_ols
+    return _fit_variogram_from_binned_data(
+        h_full,
+        count_matrices[:, 0, 1],
+        gamma_matrices[:, 0, 1],
+        model_type=model_type,
+        weight_fn=weight_fn,
+        weight_params=weight_params,
+        xmax_factor=xmax_factor,
+        fix_nugget=fix_nugget,
+        fix_sill=fix_sill,
+        is_cross=True,
+        allow_negative_sill=allow_negative_sill,
+        transform=transform,
+        plot=plot,
+        max_distance=max_distance,
+        bin_size=bin_size,
+    )
 
 def multicrossvariofit(
     df,
@@ -3287,400 +4615,434 @@ def multicrossvariofit(
     max_neighbors=None,
     transform=None,
     lag_repr="center",
+    query_chunk_size=512,
 ):
     """
-    Fit the full auto/cross variogram matrix for a set of variables.
+    Fit a full auto/cross variogram matrix using one streamed neighbour pass.
 
-    Diagonal terms are fitted with `variofit`; off-diagonal terms are fitted with
-    `crossvariofit`. The function returns both a long-form summary table and a set
-    of square parameter/R² matrices indexed by variable name.
+    Unlike the previous implementation, this function does not call `variofit`
+    and `crossvariofit` independently for every matrix component. It constructs
+    the BallTree once, visits each retained unique spatial pair once, and
+    accumulates all diagonal and off-diagonal Matheron ordinates simultaneously.
+    Each component model is then fitted from its small set of aggregated lag-bin
+    values.
 
-    For geographic, cartesian, and euclidean coordinates, both the auto- and
-    cross-variogram paths use the same BallTree-based neighbour search so that only
-    pairs within `max_distance` are retained.
+    This removes the principal source of excessive memory use for large tables:
+    repeated construction and materialization of the same pair geometry for
+    every auto- and cross-component.
 
     Parameters
     ----------
     df : pandas.DataFrame
-        Input table containing the variables and coordinates.
+        Input table containing all value and coordinate columns.
     values_cols : sequence of str
-        Column names of the variables to include in the auto/cross variogram matrix.
+        Variables included in the auto/cross variogram matrix.
     coord_cols : sequence of str or str
-        Coordinate columns, interpreted according to `distance_type`.
+        Coordinate columns interpreted according to `distance_type`.
 
-        - 'geographic':
-            (lat_col, lon_col) in degrees.
-        - 'cartesian':
-            (x_col, y_col) in linear units.
-        - 'euclidean':
-            list/tuple of columns forming an (n, d) coordinate array.
-        - 'angular':
-            a single column of angles in degrees.
-    distance_type : {'geographic', 'geographical', 'cartesian', 'euclidean', 'angular'}
-        Distance metric used to define lags.
+        - ``geographic``: ``(latitude, longitude)`` in degrees.
+        - ``cartesian``: ``(x, y)``.
+        - ``euclidean``: one or more coordinate columns.
+        - ``angular``: one angle column in degrees.
+    distance_type : {'geographic', 'geographical', 'cartesian',
+                     'euclidean', 'angular'}
+        Lag metric used to identify unique spatial pairs.
     max_distance : float
-        Maximum lag distance retained.
+        Maximum lag retained in each experimental component.
     bin_size : float
-        Lag-bin width.
+        Equal lag-bin width. The BallTree candidate radius remains
+        ``max_distance + 0.5 * bin_size``.
     estimator_type : str
-        Experimental estimator. Must be 'Matheron' because cross-variograms are
-        currently only implemented for the classical Matheron estimator.
-    model_type : {'exponential', 'cubic', 'powered_exponential', 'matern',
-                  'gaussian', 'spherical', 'damped_cosine_angle',
-                  'angular_dissimilarity'}
-        Variogram model fitted to every diagonal and off-diagonal term.
+        Must be ``'Matheron'`` because the matrix accumulator relies on the
+        bilinear Matheron auto/cross estimator.
+    model_type : str
+        Variogram model fitted independently to each matrix component.
     weight_fn : str or None, default None
-        Bin-weighting rule passed through to `variofit` and `crossvariofit`.
-    weight_params : list, dict, or None, default None
-        Parameters controlling `weight_fn`.
+        Bin-weighting rule used in every component fit.
+    weight_params : sequence, dict, or None, default None
+        Parameters passed to `compute_distance_weights`.
     xmax_factor : float, default 2.0
-        Multiplier used to cap the upper bound of the range-like parameter.
+        Range-bound multiplier used by each model fit.
     fix_nugget : bool, default True
-        If True, fix the nugget parameter at 0.
+        If True, constrain every component nugget to zero.
     fix_sill : bool, default False
-        If True, apply the fixed-sill logic used by the underlying fitting functions.
+        If True, apply the existing fixed-sill logic to each component.
     allow_negative_sill : bool, default True
-        Passed only to `crossvariofit`. If True, cross-partial-sill values are
-        allowed to be negative in semivariogram space.
+        If True, permit negative partial sills for off-diagonal components.
+        Diagonal components always retain non-negative sill bounds.
     plot_single : bool, default False
-        If True, show the individual fit plot for each diagonal and off-diagonal fit.
+        If True, plot every independently fitted matrix component.
     plot_matrix : bool, default False
-        If True, show a lower-triangular matrix plot of the fitted auto/cross
-        variograms or correlations.
+        If True, plot the fitted lower-triangular variogram or correlation
+        matrix after all fits are complete.
     balltree_leaf_size : int, default 40
-        BallTree leaf size passed to the underlying fitting functions.
+        BallTree leaf size.
     max_neighbors : int or None, default None
-        Optional cap on the number of neighbours retained per point when BallTree
-        is used.
+        Optional nearest-forward-neighbour cap per source observation. This can
+        greatly reduce total work, but produces an approximation that can
+        depend on dataframe row order.
     transform : {None, 'correlation'}, default None
-        Output transform applied after fitting.
-
-        - None:
-            Return variograms in semivariogram space.
-        - 'correlation':
-            Return normalized auto- and cross-correlation forms using the same
-            normalization rule as the corresponding fitted sill.
+        Optional output transform applied independently to each fitted component.
     lag_repr : {'center', 'edge', 'upper'}, default 'center'
-        Representative lag attached to each equal-width bin for both the auto-
-        and cross-variogram fits. This affects plotting, weighting, and fitting
-        x-values, but does not change bin membership.
+        Representative lag assigned to each equal-width bin.
+    query_chunk_size : int, default 512
+        Number of source observations queried at a time. This controls peak
+        neighbour-search memory. For a dense 140,000-row network, values such as
+        64, 128 or 256 may be safer than 512.
 
     Returns
     -------
     summary : pandas.DataFrame
-        Long-form summary with one row per fitted term. Includes variable names,
-        whether the term is auto or cross, the number of samples and lag bins,
-        fit statistics, and the fitted model parameters.
+        One row per unique matrix component with fit statistics and model
+        parameters. Rows are ordered as all diagonal auto-variograms in
+        `values_cols` order, followed by the unique ``i < j`` cross-variograms.
     results : dict
-        Dictionary keyed by `(var_i, var_j)` containing the raw outputs of
-        `variofit` or `crossvariofit`.
+        Raw six-element fit tuples keyed by ``(var_i, var_j)``. Symmetric keys
+        refer to the same result tuple.
     param_mats : dict[str, pandas.DataFrame]
-        Dictionary of square parameter matrices, one for each fitted model
-        parameter, indexed and columned by `values_cols`.
+        Square parameter matrices indexed by `values_cols`.
     r2_mats : dict[str, pandas.DataFrame]
-        Dictionary containing the weighted and ordinary R² matrices with keys
-        `r2_wls` and `r2_ols`.
+        Weighted and ordinary R-squared matrices.
 
     Notes
     -----
-    Only the lower triangle is computed explicitly for cross terms; the opposite
-    orientation is filled by symmetry in the returned dictionaries and matrices.
-    """
+    With `p` variables and `B` lag bins, the persistent accumulator scales as
+    ``O(B p^2)``. Temporary memory scales with the number of neighbour pairs in
+    one query chunk rather than the total number of retained pairs.
 
+    `query_chunk_size` changes only how the radius search is partitioned. With
+    `max_neighbors=None`, every unique pair satisfying ``i < j`` and
+    ``distance <= max_distance`` is retained. Setting `max_neighbors` to a
+    positive integer deliberately produces an approximate, row-order-dependent
+    pair set.
+    """
     _validate_transform(transform)
 
-    distance_type = str(distance_type).lower().strip()
-    if distance_type == "geographical":
-        distance_type = "geographic"
+    dt = str(distance_type).lower().strip()
+    if dt == "geographical":
+        dt = "geographic"
 
-    # Ensure the estimator is always 'Matheron' for cross-variograms
     if estimator_type != "Matheron":
-        raise ValueError("For cross-variograms, only 'Matheron' is supported.")
+        raise ValueError(
+            "For cross-variograms, only 'Matheron' is supported."
+        )
 
-    df = df.copy()
     values_cols = list(values_cols)
 
-    # --- basic column validation
-    missing_vals = [c for c in values_cols if c not in df.columns]
-    if missing_vals:
-        raise ValueError(f"Missing value columns in df: {missing_vals}")
+    if not values_cols:
+        raise ValueError("values_cols must contain at least one column name.")
 
-    if distance_type not in ("geographic", "cartesian", "euclidean", "angular"):
-        raise ValueError("distance_type must be 'geographic', 'cartesian', 'angular', or 'euclidean'")
+    missing_values = [c for c in values_cols if c not in df.columns]
+    if missing_values:
+        raise ValueError(f"Missing value columns in df: {missing_values}")
 
-    # --- Build coordinates array once
-    if distance_type == 'geographic':
-        lat = df[coord_cols[0]].to_numpy(dtype=float)
-        lon = df[coord_cols[1]].to_numpy(dtype=float)
-        coords = np.column_stack([lat, lon])
+    if dt == "geographic":
+        if not isinstance(coord_cols, (list, tuple)) or len(coord_cols) != 2:
+            raise ValueError(
+                "For geographic distance, coord_cols must contain "
+                "[latitude_column, longitude_column]."
+            )
+        coords = df[[coord_cols[0], coord_cols[1]]].to_numpy(dtype=float)
 
-    elif distance_type == 'cartesian':
-        x = df[coord_cols[0]].to_numpy(dtype=float)
-        y = df[coord_cols[1]].to_numpy(dtype=float)
-        coords = np.column_stack([x, y])
+    elif dt == "cartesian":
+        if not isinstance(coord_cols, (list, tuple)) or len(coord_cols) != 2:
+            raise ValueError(
+                "For cartesian distance, coord_cols must contain "
+                "[x_column, y_column]."
+            )
+        coords = df[[coord_cols[0], coord_cols[1]]].to_numpy(dtype=float)
 
-    elif distance_type == 'euclidean':
-        coords = df[list(coord_cols)].to_numpy(dtype=float)
-
-    elif distance_type == 'angular':
-        if isinstance(coord_cols, (list, tuple)) and len(coord_cols) == 1:
-            coords = df[coord_cols[0]].to_numpy(dtype=float)
-        elif isinstance(coord_cols, str):
-            coords = df[coord_cols].to_numpy(dtype=float)
+    elif dt == "euclidean":
+        if isinstance(coord_cols, str):
+            coord_names = [coord_cols]
         else:
-            raise ValueError("For angular distance_type, provide a single column in coord_cols.")
+            coord_names = list(coord_cols)
+        if not coord_names:
+            raise ValueError(
+                "For euclidean distance, coord_cols must contain at least one column."
+            )
+        coords = df[coord_names].to_numpy(dtype=float)
 
-    # --- Storage for results and summary
+    elif dt == "angular":
+        if isinstance(coord_cols, str):
+            angle_col = coord_cols
+        elif isinstance(coord_cols, (list, tuple)) and len(coord_cols) == 1:
+            angle_col = coord_cols[0]
+        else:
+            raise ValueError(
+                "For angular distance, provide exactly one column in coord_cols."
+            )
+        coords = df[[angle_col]].to_numpy(dtype=float)
+
+    else:
+        raise ValueError(
+            "distance_type must be 'geographic', 'cartesian', "
+            "'euclidean', or 'angular'."
+        )
+
+    values = df[values_cols].to_numpy(dtype=float)
+
+    h_full, count_matrices, gamma_matrices = (
+        _stream_matheron_variogram_matrix(
+            values,
+            coords,
+            dt,
+            max_distance,
+            bin_size,
+            lag_repr=lag_repr,
+            balltree_leaf_size=balltree_leaf_size,
+            max_neighbors=max_neighbors,
+            query_chunk_size=query_chunk_size,
+        )
+    )
+
     results = {}
     summary_rows = []
     param_keys = None
 
-    p = len(values_cols)
+    n_variables = len(values_cols)
     n_samples = int(len(df))
 
-    # --- Diagonal: auto-variograms
-    for i, vi in enumerate(values_cols):
-        vals_i = df[vi].to_numpy(dtype=float)
+    for i, var_i in enumerate(values_cols):
+        for j in range(i, n_variables):
+            var_j = values_cols[j]
+            is_cross = i != j
 
-        res = variofit(
-            values=vals_i,
-            coordinates=coords,
-            distance_type=distance_type,
-            max_distance=max_distance,
-            bin_size=bin_size,
-            estimator_type=estimator_type,
-            model_type=model_type,
-            weight_fn=weight_fn,
-            weight_params=weight_params,
-            xmax_factor=xmax_factor,
-            fix_nugget=fix_nugget,
-            fix_sill=fix_sill,
-            plot=plot_single,
-            balltree_leaf_size=balltree_leaf_size,
-            max_neighbors=max_neighbors,
-            transform=transform,
-            lag_repr=lag_repr,
-        )
-
-        h_lag, n_obs, gamma, params, r2_wls, r2_ols = res
-        results[(vi, vi)] = res
-
-        if param_keys is None:
-            param_keys = list(params.keys())
-
-        summary_rows.append({
-            "var_i": vi,
-            "var_j": vi,
-            "type": "auto",
-            "n_samples": n_samples,
-            "n_bins": int(h_lag.shape[0]),
-            "r2_wls": float(r2_wls),
-            "r2_ols": float(r2_ols),
-            **{k: float(params.get(k, np.nan)) for k in param_keys},
-        })
-
-    # --- Off-diagonal: cross-variograms (compute for i<j)
-    for i in range(p):
-        vi = values_cols[i]
-        vals_i = df[vi].to_numpy(dtype=float)
-
-        for j in range(i + 1, p):
-            vj = values_cols[j]
-            vals_j = df[vj].to_numpy(dtype=float)
-
-            # Get cross-variogram for each pair (vi, vj)
-            res = crossvariofit(
-                values1=vals_i,
-                values2=vals_j,
-                coordinates=coords,
-                distance_type=distance_type,
-                max_distance=max_distance,
-                bin_size=bin_size,
-                estimator_type="Matheron",  # strictly enforce 'Matheron' here
+            result = _fit_variogram_from_binned_data(
+                h_full,
+                count_matrices[:, i, j],
+                gamma_matrices[:, i, j],
                 model_type=model_type,
                 weight_fn=weight_fn,
                 weight_params=weight_params,
                 xmax_factor=xmax_factor,
                 fix_nugget=fix_nugget,
                 fix_sill=fix_sill,
-                allow_negative_sill=allow_negative_sill,
-                plot=plot_single,
-                balltree_leaf_size=balltree_leaf_size,
-                max_neighbors=max_neighbors,
+                is_cross=is_cross,
+                allow_negative_sill=(
+                    allow_negative_sill if is_cross else False
+                ),
                 transform=transform,
-                lag_repr=lag_repr,
+                plot=plot_single,
+                plot_title=(
+                    f"{var_i} x {var_j}" if is_cross else var_i
+                ),
+                max_distance=max_distance,
+                bin_size=bin_size,
             )
 
-            h_lag, n_obs, gamma, params, r2_wls, r2_ols = res
+            results[(var_i, var_j)] = result
+            results[(var_j, var_i)] = result
 
-            # Store results for both orientations (vi, vj) and (vj, vi)
-            results[(vi, vj)] = res
-            results[(vj, vi)] = res
+            h_lag, n_obs, gamma, params, r2_wls, r2_ols = result
 
             if param_keys is None:
                 param_keys = list(params.keys())
 
-            summary_rows.append({
-                "var_i": vi,
-                "var_j": vj,
-                "type": "cross",
-                "n_samples": n_samples,
-                "n_bins": int(h_lag.shape[0]),
-                "r2_wls": float(r2_wls),
-                "r2_ols": float(r2_ols),
-                **{k: float(params.get(k, np.nan)) for k in param_keys},
-            })
+            summary_rows.append(
+                {
+                    "var_i": var_i,
+                    "var_j": var_j,
+                    "type": "cross" if is_cross else "auto",
+                    "n_samples": n_samples,
+                    "n_bins": int(h_lag.shape[0]),
+                    "r2_wls": float(r2_wls),
+                    "r2_ols": float(r2_ols),
+                    **{
+                        key: float(params.get(key, np.nan))
+                        for key in param_keys
+                    },
+                }
+            )
 
     summary = pd.DataFrame(
         summary_rows,
-        columns=["var_i", "var_j", "type", "n_samples", "n_bins", "r2_wls", "r2_ols"] + (param_keys or [])
+        columns=[
+            "var_i",
+            "var_j",
+            "type",
+            "n_samples",
+            "n_bins",
+            "r2_wls",
+            "r2_ols",
+            *(param_keys or []),
+        ],
     )
 
-    # --- Build parameter matrices
-    idx = values_cols
+    # Restore the archived public ordering:
+    # all auto-variograms first, followed by unique i < j cross-variograms.
+    component_order = [
+        (var, var)
+        for var in values_cols
+    ] + [
+        (values_cols[i], values_cols[j])
+        for i in range(n_variables)
+        for j in range(i + 1, n_variables)
+    ]
+
+    component_rank = {
+        pair: rank
+        for rank, pair in enumerate(component_order)
+    }
+
+    summary["_component_rank"] = [
+        component_rank[(var_i, var_j)]
+        for var_i, var_j in zip(summary["var_i"], summary["var_j"])
+    ]
+
+    summary = (
+        summary
+        .sort_values("_component_rank")
+        .drop(columns="_component_rank")
+        .reset_index(drop=True)
+    )
+
     param_mats = {}
-    for k in (param_keys or []):
-        mat = pd.DataFrame(np.nan, index=idx, columns=idx, dtype=float)
-        for a in idx:
-            for b in idx:
-                if (a, b) in results:
-                    params_ab = results[(a, b)][3]
-                    mat.loc[a, b] = float(params_ab.get(k, np.nan))
-        param_mats[k] = mat
 
-    # --- R2 matrices
-    r2_wls_mat = pd.DataFrame(np.nan, index=idx, columns=idx, dtype=float)
-    r2_ols_mat = pd.DataFrame(np.nan, index=idx, columns=idx, dtype=float)
-    for a in idx:
-        for b in idx:
-            if (a, b) in results:
-                _, _, _, _, r2w, r2o = results[(a, b)]
-                r2_wls_mat.loc[a, b] = float(r2w)
-                r2_ols_mat.loc[a, b] = float(r2o)
+    for key in (param_keys or []):
+        matrix = pd.DataFrame(
+            np.nan,
+            index=values_cols,
+            columns=values_cols,
+            dtype=float,
+        )
+        for var_i in values_cols:
+            for var_j in values_cols:
+                matrix.loc[var_i, var_j] = float(
+                    results[(var_i, var_j)][3].get(key, np.nan)
+                )
+        param_mats[key] = matrix
 
-    r2_mats = {"r2_wls": r2_wls_mat, "r2_ols": r2_ols_mat}
+    r2_wls_mat = pd.DataFrame(
+        np.nan,
+        index=values_cols,
+        columns=values_cols,
+        dtype=float,
+    )
+    r2_ols_mat = pd.DataFrame(
+        np.nan,
+        index=values_cols,
+        columns=values_cols,
+        dtype=float,
+    )
 
-    # --- Matrix plot: lower triangle only
+    for var_i in values_cols:
+        for var_j in values_cols:
+            result = results[(var_i, var_j)]
+            r2_wls_mat.loc[var_i, var_j] = float(result[4])
+            r2_ols_mat.loc[var_i, var_j] = float(result[5])
+
+    r2_mats = {
+        "r2_wls": r2_wls_mat,
+        "r2_ols": r2_ols_mat,
+    }
+
     if plot_matrix:
-        nmax = int(np.ceil(float(max_distance) / float(bin_size)))
-        x_plot_max = float(np.max(_make_lag_axis(nmax, bin_size, lag_repr=lag_repr)) + bin_size / 2.0)
+        x_plot_max = float(max_distance) + 0.5 * float(bin_size)
         xfit = np.linspace(0.0, x_plot_max, 600)
 
         if transform is None:
-            y_all = []
-            for (vi, vj), res in results.items():
-                i_idx = values_cols.index(vi)
-                j_idx = values_cols.index(vj)
-                if j_idx > i_idx:
-                    continue
-                _, _, gamma_ij, _, _, _ = res
-                y_all.extend(gamma_ij.ravel())
-
-            y_all = np.asarray(y_all, float)
-            y_min, y_max = np.nanmin(y_all), np.nanmax(y_all)
-            y_min = min(0.0, y_min)
-            pad = 0.05 * (y_max - y_min)
-
+            plotted_values = np.concatenate(
+                [
+                    results[(values_cols[i], values_cols[j])][2].ravel()
+                    for i in range(n_variables)
+                    for j in range(i + 1)
+                ]
+            )
+            y_min = min(0.0, float(np.nanmin(plotted_values)))
+            y_max = float(np.nanmax(plotted_values))
+            padding = 0.05 * max(1e-12, y_max - y_min)
         else:
-            y_min, y_max = -1.0, 1.0
-            pad = 0.0
+            y_min = -1.0
+            y_max = 1.0
+            padding = 0.0
 
         fig, axes = plt.subplots(
-            p, p, figsize=(2.4 * p, 2.4 * p), dpi=200, sharex=False, sharey=True
+            n_variables,
+            n_variables,
+            figsize=(2.4 * n_variables, 2.4 * n_variables),
+            dpi=200,
+            sharex=False,
+            sharey=True,
         )
 
-        if p == 1:
+        if n_variables == 1:
             axes = np.array([[axes]])
 
-        for i, vi in enumerate(values_cols):
-            for j, vj in enumerate(values_cols):
+        for i, var_i in enumerate(values_cols):
+            for j, var_j in enumerate(values_cols):
                 ax = axes[i, j]
 
                 if j > i:
                     ax.set_axis_off()
                     continue
 
-                res = results.get((vi, vj), None)
-                if res is None:
-                    ax.set_axis_off()
-                    continue
+                h_lag, n_obs, gamma, params, r2_wls, r2_ols = results[
+                    (var_i, var_j)
+                ]
 
-                h_lag, n_obs, gamma_ij, params_ij, r2w, r2o = res
-                h = h_lag.ravel()
-                g = gamma_ij.ravel()
+                fitted_curve = _evaluate_model_from_params(
+                    model_type,
+                    xfit,
+                    params,
+                    transform=transform,
+                )
 
-                if i == j:
-                    gfit = _evaluate_model_from_params(
-                        model_type, xfit, params_ij, transform=transform
-                    )
-                else:
-                    gfit = _evaluate_model_from_params(
-                        model_type, xfit, params_ij, transform=transform
-                    )
-
-                ax.plot(h, g, 'o', ms=2.5, markeredgecolor='black')
+                ax.plot(
+                    h_lag.ravel(),
+                    gamma.ravel(),
+                    "o",
+                    ms=2.5,
+                    markeredgecolor="black",
+                )
 
                 if transform is None:
                     _plot_variogram_model_piecewise(
                         ax,
                         xfit,
-                        gfit,
-                        params=params_ij,
-                        color='k',
+                        fitted_curve,
+                        params=params,
+                        color="k",
                         lw=0.8,
-                        ls='-',
+                        ls="-",
                         zorder=2,
-                        show_zero_point=True
+                        show_zero_point=True,
                     )
                 else:
-                    if i == j:
-                        _plot_correlation_model_piecewise(
-                            ax,
-                            xfit,
-                            gfit,
-                            params=params_ij,
-                            color='k',
-                            lw=0.8,
-                            ls='-',
-                            zorder=2,
-                            show_zero_point=True
-                        )
-                    else:
-                        _plot_correlation_model_piecewise(
-                            ax,
-                            xfit,
-                            gfit,
-                            params=params_ij,
-                            color='k',
-                            lw=0.8,
-                            ls='-',
-                            zorder=2,
-                            show_zero_point=True
-                        )
+                    _plot_correlation_model_piecewise(
+                        ax,
+                        xfit,
+                        fitted_curve,
+                        params=params,
+                        color="k",
+                        lw=0.8,
+                        ls="-",
+                        zorder=2,
+                        show_zero_point=True,
+                    )
 
-                ax.set_title(f"{vi} × {vj}" if i != j else vi, fontsize=8)
-
-                ax.set_xlim(0, x_plot_max)
-                ax.set_ylim(y_min - pad, y_max + pad)
-                ax.grid(True, linestyle='--', alpha=0.2)
+                ax.set_title(
+                    f"{var_i} x {var_j}" if i != j else var_i,
+                    fontsize=8,
+                )
+                ax.set_xlim(0.0, x_plot_max)
+                ax.set_ylim(y_min - padding, y_max + padding)
+                ax.grid(True, linestyle="--", alpha=0.2)
 
                 if transform == "correlation":
-                    ax.set_yticks([-1.00, -0.50, 0.00, 0.50, 1.00])
+                    ax.set_yticks([-1.0, -0.5, 0.0, 0.5, 1.0])
 
-                if i == p - 1:
+                if i == n_variables - 1:
                     ax.set_xlabel("lag", fontsize=8)
-                else:
-                    ax.set_xlabel("")
 
                 if j == 0:
-                    if transform is None:
-                        ax.set_ylabel("γ", fontsize=8)
-                    else:
-                        ax.set_ylabel("ρ", fontsize=8)
-                else:
-                    ax.set_ylabel("")
+                    ax.set_ylabel(
+                        r"$\rho$" if transform == "correlation" else r"$\gamma$",
+                        fontsize=8,
+                    )
 
         plt.tight_layout()
         plt.show()
+        plt.close(fig)
 
     return summary, results, param_mats, r2_mats

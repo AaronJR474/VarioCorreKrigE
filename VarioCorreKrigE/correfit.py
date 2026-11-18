@@ -1,6 +1,9 @@
 """
-Tools for estimating empirical correlograms and fitting parametric
-correlation models, with optional bootstrap uncertainty quantification.
+Utilities for estimating and fitting auto- and cross-correlograms.
+
+The module supports geographic, linear, and angular lag metrics; chunked
+BallTree pair construction; exact streamed Pearson accumulation; optional
+bootstrap uncertainty; grouped fitting; and matrix-style auto/cross summaries.
 """
 
 
@@ -14,6 +17,7 @@ from matplotlib import gridspec
 from scipy import special
 from scipy.optimize import minimize
 from scipy import stats
+from sklearn.neighbors import BallTree
 
 # Geographical Distance Function
 def haversine_oq(lon1, lat1, lon2, lat2, radians=False, earth_rad=6371.227):
@@ -75,121 +79,119 @@ def haversine_oq(lon1, lat1, lon2, lat2, radians=False, earth_rad=6371.227):
 # Correlation Estimators
 def pearsonr_uncen(value1, value2):
     """
-    Pearson *uncentered* correlation (cosine similarity).
+    Compute uncentered Pearson correlation (cosine similarity).
 
-    Computes
-        rho_u = sum_i (x_i y_i) / sqrt( sum_i x_i^2 * sum_i y_i^2 )
+    The coefficient is
 
-    i.e., the cosine of the angle between the two vectors, without subtracting
-    means. This is sometimes called *cosine similarity* and differs from the
-    traditional (centered) Pearson correlation.
+        rho_u = sum(x_i y_i) / sqrt(sum(x_i^2) sum(y_i^2)),
+
+    without subtracting either vector mean.
 
     Parameters
     ----------
-    value1 : array-like of shape (n,)
-        First vector (e.g., Z_i values from pairs in a lag bin).
-    value2 : array-like of shape (n,)
-        Second vector (e.g., Z_j values from the same pairs).
-        Must correspond elementwise to `value1`.
+    value1, value2 : array_like, shape (n,)
+        Elementwise paired vectors. Non-finite pairs are removed internally.
+
     Returns
     -------
     rho : float
-        Uncentered correlation in [-1, 1]. If fewer than three finite pairs are
-        available, or if either vector has zero L2 norm after filtering finite
-        pairs, returns `np.nan`.
+        Uncentered correlation in ``[-1, 1]``. Returns ``np.nan`` when fewer
+        than three finite pairs remain or either filtered vector has zero
+        Euclidean norm.
 
     Notes
     -----
-    • More sensitive to scale and offset than centered Pearson.
-    • If you want invariance to additive offsets, use `pearsonr_cen`.
-    • NaN/Inf handling should be performed by the caller or within this
-      function by masking to finite pairs prior to computation.
+    Unlike centered Pearson correlation, a nonzero constant vector is valid
+    because cosine similarity depends on vector direction rather than variance.
     """
+    x = np.asarray(value1, dtype=float).ravel()
+    y = np.asarray(value2, dtype=float).ravel()
 
-    if value1.size < 3:
+    if x.shape != y.shape:
+        raise ValueError("value1 and value2 must have the same shape.")
+
+    finite = np.isfinite(x) & np.isfinite(y)
+    x = x[finite]
+    y = y[finite]
+
+    if x.size < 3:
         return np.nan
 
-    p_uncen = ((np.sum(value1 * value2) * (1 / value1.size)) /
-              (np.sqrt((1 / value1.size) * np.sum(value1 ** 2)) *
-                np.sqrt((1 / value1.size) * np.sum(value2 ** 2))
-    ))
+    denominator = np.linalg.norm(x) * np.linalg.norm(y)
+    if not np.isfinite(denominator) or denominator <= 0.0:
+        return np.nan
 
-    return p_uncen
+    return float(np.clip(np.dot(x, y) / denominator, -1.0, 1.0))
+
 
 def pearsonr_cen(value1, value2):
-
     """
-    Pearson correlation coefficient (centered).
-
-    Computes the standard Pearson correlation (mean-centered) between the two
-    vectors. Typical implementation uses `scipy.stats.pearsonr` under the hood.
+    Compute the centered Pearson correlation coefficient.
 
     Parameters
     ----------
-    value1 : array-like of shape (n,)
-        First vector (e.g., Z_i values from pairs in a lag bin).
-    value2 : array-like of shape (n,)
-        Second vector (e.g., Z_j values from the same pairs).
+    value1, value2 : array_like, shape (n,)
+        Elementwise paired vectors. Non-finite pairs are removed internally.
 
     Returns
     -------
     rho : float
-        Centered Pearson correlation in [-1, 1]. Returns `np.nan` if fewer than
-        three values are provided or if the correlation is undefined.
-
-
-    Notes
-    -----
-    • SciPy’s `pearsonr` does **not** ignore NaNs by default. You should drop
-      non-finite pairs (NaN/Inf) before calling it:
-        mask = np.isfinite(value1) & np.isfinite(value2)
-        pearsonr(value1[mask], value2[mask])
-    • Requires at least three finite observations.
+        Pearson correlation in ``[-1, 1]``. Returns ``np.nan`` when fewer than
+        three finite pairs remain or either filtered vector is constant.
     """
+    x = np.asarray(value1, dtype=float).ravel()
+    y = np.asarray(value2, dtype=float).ravel()
 
-    if value1.size < 3:
+    if x.shape != y.shape:
+        raise ValueError("value1 and value2 must have the same shape.")
+
+    finite = np.isfinite(x) & np.isfinite(y)
+    x = x[finite]
+    y = y[finite]
+
+    if x.size < 3:
+        return np.nan
+    if np.all(x == x[0]) or np.all(y == y[0]):
         return np.nan
 
-    res = stats.pearsonr(value1, value2).statistic
+    return float(stats.pearsonr(x, y).statistic)
 
-    return res
 
 def spearmanr_bin(value1, value2):
     """
-    Spearman's rank correlation coefficient (ρ).
-
-    Computes Pearson correlation on the ranks of the data (monotonic association),
-    typically via `scipy.stats.spearmanr`, which handles ties by average ranks.
+    Compute Spearman's rank correlation coefficient.
 
     Parameters
     ----------
-    value1 : array-like of shape (n,)
-        First vector (e.g., Z_i values from pairs in a lag bin).
-    value2 : array-like of shape (n,)
-        Second vector (e.g., Z_j values from the same pairs).
+    value1, value2 : array_like, shape (n,)
+        Elementwise paired vectors. Non-finite pairs are removed internally.
 
     Returns
     -------
     rho : float
-        Spearman rank correlation in [-1, 1]. If fewer than three finite pairs
-        remain after filtering, returns `np.nan`.
+        Spearman correlation in ``[-1, 1]``. Returns ``np.nan`` when fewer than
+        three finite pairs remain or either filtered vector is constant.
 
     Notes
     -----
-    • More robust to outliers and nonlinear monotone relationships than Pearson.
-    • SciPy’s `spearmanr` does not ignore NaNs by default; drop non-finite
-      pairs before calling:
-        mask = np.isfinite(value1) & np.isfinite(value2)
-        spearmanr(value1[mask], value2[mask])
-    • Requires at least three finite observations.
-
+    Ties are assigned average ranks by :func:`scipy.stats.spearmanr`.
     """
-    if value1.size < 3:
+    x = np.asarray(value1, dtype=float).ravel()
+    y = np.asarray(value2, dtype=float).ravel()
+
+    if x.shape != y.shape:
+        raise ValueError("value1 and value2 must have the same shape.")
+
+    finite = np.isfinite(x) & np.isfinite(y)
+    x = x[finite]
+    y = y[finite]
+
+    if x.size < 3:
+        return np.nan
+    if np.all(x == x[0]) or np.all(y == y[0]):
         return np.nan
 
-    res = stats.spearmanr(value1, value2).statistic
-
-    return res
+    return float(stats.spearmanr(x, y).statistic)
 
 # Correlation Models
 def _apply_alpha(h, R0, alpha):
@@ -281,7 +283,8 @@ def gaussian(h, r, alpha=1.0):
 
     Definition
     ----------
-    Effective range r corresponds to a = r / 2 (≈95% decorrelation).
+    Range parameter r corresponds to a = r / 2, giving
+    R0(r) = exp(-4) ≈ 0.018.
     Unscaled kernel:
         R0(h) = exp( - (h / a)^2 )
     Returned correlation:
@@ -293,7 +296,8 @@ def gaussian(h, r, alpha=1.0):
     h : array-like or float
         Nonnegative lag distance(s).
     r : float
-        Effective range; mapped to a = r / 2.
+        Range parameter mapped to a = r / 2; the correlation at h = r is
+        approximately 0.018.
     alpha : float, default 1.0
         0 <= alpha <= 1. Scales correlation for h > 0; rho(0) = 1 always.
 
@@ -409,7 +413,8 @@ def matern(h, r, s, alpha=1.0):
     h : array-like or float
         Nonnegative lag distance(s).
     r : float
-        Effective range; mapped to a = r / 2 (≈95% decorrelation under this scaling).
+        Range-like parameter mapped to a = r / 2. Decay at h = r depends on
+        the smoothness parameter `s`.
     s : float
         Smoothness parameter (ν > 0). Smaller ν → rougher field; large ν → approaches Gaussian.
     alpha : float, default 1.0
@@ -526,8 +531,8 @@ def angular_dissimilarity(theta_deg, c, alpha=1.0):
     pow_term = np.where(base > 0.0, np.power(base, exponent), 0.0)
     R0 = pref * pow_term
 
-    # enforce rho(0)=1 and apply alpha for θ>0 (use the *original* theta for the 0-test)
-    return _apply_alpha(theta, R0, alpha)
+    # Apply the zero-lag rule after clamping to the documented [0, 180] domain.
+    return _apply_alpha(th, R0, alpha)
 
 
 CORRELATION_MODELS = {
@@ -661,9 +666,9 @@ def make_init_and_bounds(model, h, rho, xmax_factor=2.0, fix_alpha=True):
         Lag-bin centres used in the fit.
     rho : array-like of float
         Empirical correlation values at the same lags.
-    xmax_factor : float, default 2.0
+    xmax_factor : float or None, default 2.0
         Upper multiplier used to cap range-like parameters relative to the
-        largest observed lag.
+        largest observed lag. If None, no upper bound is imposed.
     fix_alpha : bool, default True
         If True, fix `alpha=1` and fit a model with no nugget jump. If False,
         estimate `alpha` in `(0, 1)`.
@@ -696,9 +701,13 @@ def make_init_and_bounds(model, h, rho, xmax_factor=2.0, fix_alpha=True):
         1e-3, 1.0
     )
 
-    # range bounds: lower > 0; upper capped at xmax_factor * h_max
+    # range bounds: lower > 0; optionally upper-capped by xmax_factor * h_max
     r_lo = max(1e-6, 0.5 * h_min)
-    r_hi = xmax_factor * h_max if np.isfinite(h_max) and h_max > 0 else None
+    r_hi = (
+        None if xmax_factor is None
+        else xmax_factor * h_max if np.isfinite(h_max) and h_max > 0
+        else None
+    )
     r_bounds = (r_lo, r_hi)
 
     # alpha bounds
@@ -712,7 +721,7 @@ def make_init_and_bounds(model, h, rho, xmax_factor=2.0, fix_alpha=True):
         beta0 = 1.0
         x0 = (r0, beta0, alpha0)
         bounds = (
-            r_bounds,          # r (capped at 2*max(h))
+            r_bounds,          # r (capped at xmax_factor * max(h))
             (1e-2, 2.0),       # beta
             alpha_bounds       # alpha
         )
@@ -721,7 +730,7 @@ def make_init_and_bounds(model, h, rho, xmax_factor=2.0, fix_alpha=True):
         nu0 = 0.5
         x0 = (r0, nu0, alpha0)
         bounds = (
-            r_bounds,          # r (capped at 2*max(h))
+            r_bounds,          # r (capped at xmax_factor * max(h))
             (1e-3, 5.0),       # nu
             alpha_bounds       # alpha
         )
@@ -740,9 +749,11 @@ def make_init_and_bounds(model, h, rho, xmax_factor=2.0, fix_alpha=True):
         # lower bound ~ half the smallest nonzero angle (keeps c > 0 and avoids overfitting tiny scales)
         c_lo = max(1e-3, 0.5 * h_min if np.isfinite(h_min) and h_min > 0 else 1e-3)
 
-        # upper bound: different per kernel
-        if model == "angular_dissimilarity":
-            # clamp at 180°, as the kernel is defined on [0, 180]
+        # upper bound: different per kernel; xmax_factor=None removes it
+        if xmax_factor is None:
+            c_hi = None
+        elif model == "angular_dissimilarity":
+            # clamp at 180° when a finite factor is requested
             c_hi_raw = xmax_factor * h_max if np.isfinite(h_max) and h_max > 0 else deg_cap
             c_hi = min(deg_cap, c_hi_raw)
         else:  # damped_cosine_angle
@@ -813,6 +824,22 @@ def r2_score_weighted(y, yhat, w=None):
     return 1.0 - ss_res / ss_tot if ss_tot > 0 else np.nan
 
 def _alpha_from_c0_b(c0, b):
+    """
+    Convert structured and nugget variance components to `alpha`.
+
+    Parameters
+    ----------
+    c0 : float
+        Structured variance component.
+    b : float
+        Nugget variance component.
+
+    Returns
+    -------
+    alpha : float
+        Positive-lag correlation scale ``c0 / (c0 + b)``. Returns 0 when the
+        supplied total variance is not positive.
+    """
     c0 = float(c0)
     b = float(b)
     sigma2 = c0 + b
@@ -822,6 +849,25 @@ def _alpha_from_c0_b(c0, b):
 
 
 def _c0_b_from_alpha(alpha, sigma2=1.0):
+    """
+    Convert `alpha` to structured and nugget variance components.
+
+    Parameters
+    ----------
+    alpha : float
+        Positive-lag correlation scale.
+    sigma2 : float, default 1.0
+        Total variance used for the public variance-style parameter summary.
+
+    Returns
+    -------
+    c0 : float
+        Structured component ``alpha * sigma2``.
+    b : float
+        Nugget component ``(1 - alpha) * sigma2``.
+    sigma2 : float
+        Total variance returned unchanged.
+    """
     alpha = float(alpha)
     sigma2 = float(sigma2)
     c0 = alpha * sigma2
@@ -943,124 +989,708 @@ def _make_lag_axis(nmax, bin_size, lag_repr="center"):
 
 def _safe_bin_correlation(correlation_fn, x, y, min_pairs=3):
     """
-    Safe bin-level correlation with finite filtering and constant checks.
-    Returns np.nan if the correlation is undefined.
+    Evaluate one correlation estimator after pairwise finite filtering.
+
+    Parameters
+    ----------
+    correlation_fn : callable
+        Correlation estimator accepting two one-dimensional arrays.
+    x, y : array_like
+        Elementwise paired samples.
+    min_pairs : int, default 3
+        Minimum number of finite pairs required.
+
+    Returns
+    -------
+    rho : float
+        Finite correlation coefficient, or ``np.nan`` when the estimator is
+        undefined or fewer than `min_pairs` finite pairs remain.
+
+    Notes
+    -----
+    Constant-vector handling is delegated to `correlation_fn`. This is necessary
+    because centered Pearson and Spearman correlations are undefined for a
+    constant vector, whereas uncentered Pearson correlation remains defined for
+    a nonzero constant vector.
     """
-    x = np.asarray(x, float)
-    y = np.asarray(y, float)
+    x = np.asarray(x, dtype=float).ravel()
+    y = np.asarray(y, dtype=float).ravel()
 
-    keep = np.isfinite(x) & np.isfinite(y)
-    x = x[keep]
-    y = y[keep]
+    if x.shape != y.shape:
+        raise ValueError("x and y must have the same shape.")
 
-    if x.size < min_pairs:
-        return np.nan
+    finite = np.isfinite(x) & np.isfinite(y)
+    x = x[finite]
+    y = y[finite]
 
-    if np.all(x == x[0]) or np.all(y == y[0]):
+    if x.size < int(min_pairs):
         return np.nan
 
     try:
-        val = correlation_fn(x, y)
+        value = correlation_fn(x, y)
     except Exception:
         return np.nan
 
-    return float(val) if np.isfinite(val) else np.nan
+    return float(value) if np.isfinite(value) else np.nan
 
-def _prepare_crosscorrelation_geometry(coordinates, distance_type, bin_size, max_distance, lag_repr="center"):
+def _prepare_balltree_lag_search(
+    coordinates,
+    distance_type,
+    max_distance,
+    bin_size,
+    balltree_leaf_size=40,
+):
     """
-    Precompute pair geometry and lag-bin assignments for a fixed coordinate set.
+    Prepare a BallTree and buffered radius for one supported lag metric.
 
-    Pair membership is defined by interval binning:
-        bin k contains distances in [k*bin_size, (k+1)*bin_size),
-    with the final bin capped at `max_distance`.
+    The neighbour query intentionally uses
 
-    This depends only on the coordinates and distance settings, so it can be
-    reused across many cross-correlation fits on the same sites.
+        max_distance + 0.5 * bin_size
+
+    as its candidate radius. Every returned distance is subsequently converted
+    back to the public lag units and checked against `max_distance` using a
+    small floating-point tolerance. The buffer therefore protects the outer
+    boundary without materially expanding the formal maximum lag.
+
+    Parameters
+    ----------
+    coordinates : array_like, shape (n, d) or (n,)
+        Observation coordinates.
+
+        - ``geographic`` or ``geographical``: latitude and longitude in degrees.
+        - ``cartesian``: x and y coordinates.
+        - ``euclidean``: one or more coordinates in a common linear system.
+        - ``angular``: one angle in degrees per observation.
+    distance_type : {'geographic', 'geographical', 'cartesian',
+                     'euclidean', 'angular'}
+        Metric used to define lag distance.
+    max_distance : float
+        Maximum lag retained by the empirical correlogram.
+    bin_size : float
+        Equal-width lag-bin size in the same units as `max_distance`.
+    balltree_leaf_size : int, default 40
+        Leaf size passed to :class:`sklearn.neighbors.BallTree`.
+
+    Returns
+    -------
+    tree : sklearn.neighbors.BallTree
+        Tree constructed in the metric space used for radius queries.
+    points : ndarray, shape (n, q)
+        Coordinates supplied to the tree. Geographic coordinates are in
+        radians; angular coordinates are represented on the unit circle.
+    search_radius : float
+        Buffered radius in the BallTree metric.
+    normalized_distance_type : str
+        Normalized distance label used when converting returned distances.
+
+    Notes
+    -----
+    Geographic searches use the haversine metric and an Earth radius of
+    6371.227 km. Angular searches use Euclidean chord distance on
+    ``(cos(theta), sin(theta))`` and are converted back to degrees afterwards.
+    """
+    coords = np.asarray(coordinates, dtype=float)
+    if coords.ndim == 1:
+        coords = coords.reshape(-1, 1)
+
+    if coords.ndim != 2:
+        raise ValueError(
+            "coordinates must be a one- or two-dimensional numeric array."
+        )
+    if coords.shape[0] < 2:
+        raise ValueError("Need at least two coordinates to construct spatial pairs.")
+    if not np.all(np.isfinite(coords)):
+        raise ValueError("coordinates contain NaN or infinite values.")
+    if float(max_distance) <= 0.0:
+        raise ValueError("max_distance must be > 0.")
+    if float(bin_size) <= 0.0:
+        raise ValueError("bin_size must be > 0.")
+    if int(balltree_leaf_size) < 1:
+        raise ValueError("balltree_leaf_size must be a positive integer.")
+
+    dt = str(distance_type).lower().strip()
+    if dt == "geographical":
+        dt = "geographic"
+
+    earth_rad = 6371.227
+    search_distance = float(max_distance) + 0.5 * float(bin_size)
+
+    if dt == "geographic":
+        if coords.shape[1] != 2:
+            raise ValueError(
+                "geographic coordinates must have shape (n, 2): latitude, longitude."
+            )
+        points = np.deg2rad(coords[:, [0, 1]])
+        tree = BallTree(
+            points,
+            metric="haversine",
+            leaf_size=int(balltree_leaf_size),
+        )
+        search_radius = search_distance / earth_rad
+
+    elif dt == "cartesian":
+        if coords.shape[1] != 2:
+            raise ValueError(
+                "cartesian coordinates must have shape (n, 2): (x, y)."
+            )
+        points = coords
+        tree = BallTree(
+            points,
+            metric="euclidean",
+            leaf_size=int(balltree_leaf_size),
+        )
+        search_radius = search_distance
+
+    elif dt == "euclidean":
+        points = coords
+        tree = BallTree(
+            points,
+            metric="euclidean",
+            leaf_size=int(balltree_leaf_size),
+        )
+        search_radius = search_distance
+
+    elif dt == "angular":
+        if coords.shape[1] != 1:
+            raise ValueError(
+                "angular distance requires one angular coordinate per row."
+            )
+        theta = np.deg2rad(coords[:, 0])
+        points = np.column_stack([np.cos(theta), np.sin(theta)])
+        tree = BallTree(
+            points,
+            metric="euclidean",
+            leaf_size=int(balltree_leaf_size),
+        )
+        angular_search_distance = min(search_distance, 180.0)
+        search_radius = 2.0 * np.sin(
+            np.deg2rad(angular_search_distance) / 2.0
+        )
+
+    else:
+        raise ValueError(
+            "distance_type must be 'geographic', 'cartesian', "
+            "'euclidean', or 'angular'."
+        )
+
+    return tree, points, float(search_radius), dt
+
+
+def _convert_balltree_distances(distances, distance_type):
+    """
+    Convert BallTree distances to the lag units used by the public API.
+
+    Parameters
+    ----------
+    distances : array_like
+        Distances returned by ``BallTree.query_radius``.
+    distance_type : {'geographic', 'cartesian', 'euclidean', 'angular'}
+        Normalized metric label returned by `_prepare_balltree_lag_search`.
+
+    Returns
+    -------
+    converted : ndarray
+        Kilometres for geographic coordinates, degrees for angular coordinates,
+        or unchanged coordinate units for Cartesian/Euclidean coordinates.
+    """
+    d = np.asarray(distances, dtype=float)
+
+    if distance_type == "geographic":
+        return d * 6371.227
+
+    if distance_type == "angular":
+        chord = np.clip(d, 0.0, 2.0)
+        return np.rad2deg(2.0 * np.arcsin(0.5 * chord))
+
+    return d
+
+
+def _iter_unique_balltree_pairs(
+    coordinates,
+    distance_type,
+    max_distance,
+    bin_size,
+    balltree_leaf_size=40,
+    max_neighbors=None,
+    query_chunk_size=512,
+):
+    """
+    Yield unique ``i < j`` neighbour pairs in memory-bounded query chunks.
 
     Parameters
     ----------
     coordinates : array_like
-        Site coordinates.
-    distance_type : {'geographic', 'cartesian', 'angular', 'euclidean'}
-        Distance metric used to form lag bins.
-    bin_size : float
-        Bin width.
+        Coordinates interpreted according to `distance_type`.
+    distance_type : {'geographic', 'geographical', 'cartesian',
+                     'euclidean', 'angular'}
+        Lag metric used to identify neighbouring observations.
     max_distance : float
-        Maximum retained lag distance.
-    lag_repr : {"center", "edge", "upper"}, default "center"
-        Representative lag attached to each equal-width bin.
+        Maximum lag ultimately retained. The BallTree candidate query uses
+        ``max_distance + 0.5 * bin_size`` and final distances are checked against
+        `max_distance`, with a small floating-point tolerance, after conversion
+        to public lag units.
+    bin_size : float
+        Lag-bin width and outer-boundary search buffer scale.
+    balltree_leaf_size : int, default 40
+        Leaf size used to construct the BallTree.
+    max_neighbors : int or None, default None
+        Optional number of nearest forward neighbours retained for each source
+        observation after enforcing ``j > i`` and `max_distance`. If None, every
+        unique pair within `max_distance` is retained. A positive value is an
+        approximation and can make results depend on dataframe row order.
+    query_chunk_size : int, default 512
+        Number of source observations submitted to each radius query. Reducing
+        this value lowers temporary neighbour-query memory without removing any
+        pairs when `max_neighbors=None`.
+
+    Yields
+    ------
+    i_idx : ndarray of int64
+        Source indices for one chunk of unique pairs.
+    j_idx : ndarray of int64
+        Target indices satisfying ``j_idx > i_idx``.
+    distances : ndarray of float
+        Pair distances in the public lag units.
+
+    Notes
+    -----
+    Chunking changes only when pairs are processed. It does not subsample the
+    retained pair set. `max_neighbors`, when specified, is the only deliberate
+    pair-reduction control.
+    """
+    tree, points, search_radius, dt = _prepare_balltree_lag_search(
+        coordinates,
+        distance_type,
+        max_distance,
+        bin_size,
+        balltree_leaf_size=balltree_leaf_size,
+    )
+
+    n = points.shape[0]
+    query_chunk_size = int(query_chunk_size)
+    if query_chunk_size < 1:
+        raise ValueError("query_chunk_size must be a positive integer.")
+
+    if max_neighbors is not None:
+        max_neighbors = int(max_neighbors)
+        if max_neighbors < 1:
+            raise ValueError(
+                "max_neighbors must be None or a positive integer."
+            )
+
+    distance_limit = float(max_distance)
+    distance_tolerance = (
+        32.0 * np.finfo(float).eps * max(1.0, abs(distance_limit))
+    )
+
+    for start in range(0, n, query_chunk_size):
+        stop = min(start + query_chunk_size, n)
+
+        ind_list, dist_list = tree.query_radius(
+            points[start:stop],
+            r=search_radius,
+            return_distance=True,
+            sort_results=True,
+        )
+
+        i_parts = []
+        j_parts = []
+        distance_parts = []
+
+        for local_i, (indices, raw_distances) in enumerate(
+            zip(ind_list, dist_list)
+        ):
+            i = start + local_i
+            indices = np.asarray(indices, dtype=np.int64)
+            raw_distances = np.asarray(raw_distances, dtype=float)
+
+            forward = indices > i
+            if not np.any(forward):
+                continue
+
+            js = indices[forward]
+            d_ij = _convert_balltree_distances(
+                raw_distances[forward], dt
+            )
+
+            within_limit = d_ij <= distance_limit + distance_tolerance
+            if not np.any(within_limit):
+                continue
+
+            js = js[within_limit]
+            d_ij = d_ij[within_limit]
+
+            if max_neighbors is not None:
+                js = js[:max_neighbors]
+                d_ij = d_ij[:max_neighbors]
+
+            if js.size == 0:
+                continue
+
+            i_parts.append(np.full(js.size, i, dtype=np.int64))
+            j_parts.append(js.astype(np.int64, copy=False))
+            distance_parts.append(d_ij.astype(float, copy=False))
+
+        if i_parts:
+            yield (
+                np.concatenate(i_parts),
+                np.concatenate(j_parts),
+                np.concatenate(distance_parts),
+            )
+
+
+def _prepare_crosscorrelation_geometry(
+    coordinates,
+    distance_type,
+    bin_size,
+    max_distance,
+    lag_repr="center",
+    balltree_leaf_size=40,
+    max_neighbors=None,
+    query_chunk_size=512,
+):
+    """
+    Materialize unique pair geometry for repeated cross-correlation fits.
+
+    This compatibility helper uses the same chunked BallTree search as the
+    streamed routines but concatenates all retained ``i < j`` pairs into memory.
+    It is therefore suitable for moderate datasets or explicit geometry reuse,
+    but it is not the memory-optimal path used by `multicrosscorrefit`.
+
+    Parameters
+    ----------
+    coordinates : array_like
+        Site coordinates interpreted according to `distance_type`.
+    distance_type : {'geographic', 'geographical', 'cartesian',
+                     'euclidean', 'angular'}
+        Lag metric.
+    bin_size : float
+        Equal lag-bin width.
+    max_distance : float
+        Maximum retained lag.
+    lag_repr : {'center', 'edge', 'upper'}, default 'center'
+        Representative lag attached to each bin.
+    balltree_leaf_size : int, default 40
+        BallTree leaf size.
+    max_neighbors : int or None, default None
+        Optional approximate nearest-forward-neighbour cap.
+    query_chunk_size : int, default 512
+        Number of source observations queried at once.
 
     Returns
     -------
     pair_geometry : dict
-        Dictionary containing directional pair indices, interval-bin indices,
-        and the representative lag axis.
+        Dictionary containing ``i_idx``, ``j_idx``, ``distances``, ``bin_idx``
+        and ``h_full``.
     """
-    coords = np.asarray(coordinates, float)
-    n = len(coords)
+    nmax = int(np.ceil(float(max_distance) / float(bin_size)))
+    if nmax <= 0:
+        raise ValueError("max_distance / bin_size must be > 0.")
 
-    if n < 2:
-        raise ValueError("Need at least 2 points to compute a cross-correlogram.")
+    i_parts = []
+    j_parts = []
+    distance_parts = []
 
-    dt = str(distance_type).lower()
+    for i_idx, j_idx, distances in _iter_unique_balltree_pairs(
+        coordinates,
+        distance_type,
+        max_distance,
+        bin_size,
+        balltree_leaf_size=balltree_leaf_size,
+        max_neighbors=max_neighbors,
+        query_chunk_size=query_chunk_size,
+    ):
+        i_parts.append(i_idx)
+        j_parts.append(j_idx)
+        distance_parts.append(distances)
 
-    if dt == "geographic":
-        lat = coords[:, 0]
-        lon = coords[:, 1]
-        distance = np.asarray(
-            haversine_oq(lon, lat, lon, lat, radians=False, earth_rad=6371.227),
-            dtype=float
+    if not i_parts:
+        raise ValueError(
+            "No unique neighbour pairs were found within max_distance."
         )
 
-    elif dt == "cartesian":
-        if coords.shape[1] != 2:
-            raise ValueError("cartesian requires coordinates shape (n,2): (x, y)")
-        dx = coords[:, None, 0] - coords[None, :, 0]
-        dy = coords[:, None, 1] - coords[None, :, 1]
-        distance = np.hypot(dx, dy)
+    i_idx = np.concatenate(i_parts)
+    j_idx = np.concatenate(j_parts)
+    distances = np.concatenate(distance_parts)
+    bin_idx = np.floor(distances / float(bin_size)).astype(np.int64)
+    bin_idx = np.minimum(bin_idx, nmax - 1)
 
-    elif dt == "euclidean":
-        diff = coords[:, None, :] - coords[None, :, :]
-        distance = np.linalg.norm(diff, axis=-1)
+    return {
+        "i_idx": i_idx,
+        "j_idx": j_idx,
+        "distances": distances,
+        "bin_idx": bin_idx,
+        "h_full": _make_lag_axis(nmax, bin_size, lag_repr=lag_repr),
+    }
 
-    elif dt == "angular":
-        theta_deg = np.asarray(coords, float)
-        if theta_deg.ndim == 2:
-            if theta_deg.shape[1] != 1:
-                raise ValueError("angular distance requires a single angular coordinate per row.")
-        theta = np.radians(theta_deg.ravel())
-        cos_diff = np.cos(theta[:, None] - theta[None, :])
-        ang_rad = np.arccos(np.clip(cos_diff, -1.0, 1.0))
-        distance = np.degrees(ang_rad)
 
-    else:
+def _stream_correlation_matrix(
+    values,
+    coordinates,
+    distance_type,
+    max_distance,
+    bin_size,
+    correlation_type,
+    lag_repr="center",
+    balltree_leaf_size=40,
+    max_neighbors=None,
+    query_chunk_size=512,
+):
+    """
+    Compute all auto- and cross-correlograms in one streamed neighbour pass.
+
+    Let ``X_q = Z[i_q, :]`` and ``Y_q = Z[j_q, :]`` for each retained unique
+    spatial pair ``q = (i_q, j_q)`` with ``i_q < j_q``. For every lag bin and
+    ordered variable component ``(a, b)``, the empirical correlation is computed
+    from the paired samples ``X_q[a]`` and ``Y_q[b]`` for which both values are
+    finite.
+
+    For centered Pearson correlation the streamed sufficient statistics are
+
+        N, sum(X), sum(Y), sum(X^2), sum(Y^2), sum(XY),
+
+    and the coefficient is evaluated as
+
+        rho = [sum(XY) - sum(X)sum(Y)/N]
+              / sqrt([sum(X^2) - sum(X)^2/N]
+                     [sum(Y^2) - sum(Y)^2/N]).
+
+    For uncentered Pearson correlation the coefficient is
+
+        rho_u = sum(XY) / sqrt(sum(X^2)sum(Y^2)).
+
+    These two estimators therefore require only ``O(B p^2)`` persistent memory
+    for ``B`` bins and ``p`` variables, independent of the total pair count.
+
+    Exact Spearman correlation requires the complete paired samples within each
+    bin so that global ranks can be assigned. The neighbour search remains
+    chunked, but paired source/target value matrices are retained by bin. Its
+    persistent memory is therefore ``O(P p)`` for ``P`` retained pairs rather
+    than ``O(B p^2)``. No approximation is introduced.
+
+    Parameters
+    ----------
+    values : array_like, shape (n, p) or (n,)
+        One or more variables observed at common coordinates.
+    coordinates : array_like
+        Coordinates interpreted according to `distance_type`.
+    distance_type : {'geographic', 'geographical', 'cartesian',
+                     'euclidean', 'angular'}
+        Lag metric used to identify unique spatial pairs.
+    max_distance : float
+        Maximum lag retained in the empirical correlograms.
+    bin_size : float
+        Equal lag-bin width. Candidate search uses
+        ``max_distance + 0.5 * bin_size`` and final membership uses
+        `max_distance`.
+    correlation_type : {'pearsonr', 'uncentered pearsonr', 'spearman'}
+        Bin-level correlation estimator.
+    lag_repr : {'center', 'edge', 'upper'}, default 'center'
+        Representative lag assigned to each bin.
+    balltree_leaf_size : int, default 40
+        BallTree leaf size.
+    max_neighbors : int or None, default None
+        Optional approximate nearest-forward-neighbour cap. If None, every
+        unique pair within `max_distance` is retained.
+    query_chunk_size : int, default 512
+        Number of source observations queried at a time. This is the principal
+        temporary-memory control for Pearson estimators.
+
+    Returns
+    -------
+    h_full : ndarray, shape (B,)
+        Representative lag for every bin.
+    counts : ndarray of int64, shape (B, p, p)
+        Number of unique spatial pairs with finite values for both variables
+        in every ordered component.
+    rho : ndarray, shape (B, p, p)
+        Empirical correlation matrix for every lag bin. Undefined components
+        are NaN.
+
+    Notes
+    -----
+    The unique-pair orientation matches `correfit` and `crosscorrefit`:
+    source values come from the smaller row index and target values from the
+    larger row index. The matrix is not forcibly symmetrized here;
+    `multicrosscorrefit` fits the unique ``i <= j`` components and mirrors those
+    fitted results in its returned dictionaries and matrices, preserving the
+    historical public behaviour.
+    """
+    values = np.asarray(values, dtype=float)
+    if values.ndim == 1:
+        values = values.reshape(-1, 1)
+    if values.ndim != 2:
+        raise ValueError("values must have shape (n,) or (n, p).")
+
+    coords = np.asarray(coordinates, dtype=float)
+    if values.shape[0] != coords.shape[0]:
         raise ValueError(
-            "Invalid distance_type: choose 'geographic', 'cartesian', 'angular', or 'euclidean'"
+            "values and coordinates must contain the same number of rows."
+        )
+
+    correlation_type = str(correlation_type).lower().strip()
+    if correlation_type not in {
+        "pearsonr", "uncentered pearsonr", "spearman"
+    }:
+        raise ValueError(
+            "correlation_type must be 'pearsonr', "
+            "'uncentered pearsonr', or 'spearman'."
         )
 
     nmax = int(np.ceil(float(max_distance) / float(bin_size)))
     if nmax <= 0:
         raise ValueError("max_distance / bin_size must be > 0.")
 
-    i_idx, j_idx = np.triu_indices(n, k=1)
-    d = distance[i_idx, j_idx]
-
-    keep = np.isfinite(d) & (d >= 0.0) & (d <= float(max_distance))
-    i_idx = i_idx[keep]
-    j_idx = j_idx[keep]
-    d = d[keep]
-
-    bin_idx = np.floor(d / float(bin_size)).astype(int)
-    bin_idx = np.minimum(bin_idx, nmax - 1)
-
+    n_variables = values.shape[1]
     h_full = _make_lag_axis(nmax, bin_size, lag_repr=lag_repr)
+    n_pair_chunks = 0
 
-    return {
-        "i_idx": i_idx,
-        "j_idx": j_idx,
-        "bin_idx": bin_idx,
-        "h_full": h_full,
-    }
+    if correlation_type in {"pearsonr", "uncentered pearsonr"}:
+        shape = (nmax, n_variables, n_variables)
+        counts = np.zeros(shape, dtype=np.int64)
+        sum_x = np.zeros(shape, dtype=np.float64)
+        sum_y = np.zeros(shape, dtype=np.float64)
+        sum_x2 = np.zeros(shape, dtype=np.float64)
+        sum_y2 = np.zeros(shape, dtype=np.float64)
+        sum_xy = np.zeros(shape, dtype=np.float64)
+
+        for i_idx, j_idx, distances in _iter_unique_balltree_pairs(
+            coords,
+            distance_type,
+            max_distance,
+            bin_size,
+            balltree_leaf_size=balltree_leaf_size,
+            max_neighbors=max_neighbors,
+            query_chunk_size=query_chunk_size,
+        ):
+            n_pair_chunks += 1
+            bin_idx = np.floor(distances / float(bin_size)).astype(np.int64)
+            bin_idx = np.minimum(bin_idx, nmax - 1)
+
+            source = values[i_idx, :]
+            target = values[j_idx, :]
+
+            for k in np.unique(bin_idx):
+                use = bin_idx == k
+                x = source[use, :]
+                y = target[use, :]
+
+                valid_x = np.isfinite(x)
+                valid_y = np.isfinite(y)
+                if not np.any(valid_x) or not np.any(valid_y):
+                    continue
+
+                x0 = np.where(valid_x, x, 0.0)
+                y0 = np.where(valid_y, y, 0.0)
+                vx = valid_x.astype(np.int64, copy=False)
+                vy = valid_y.astype(np.int64, copy=False)
+                vx_f = vx.astype(np.float64, copy=False)
+                vy_f = vy.astype(np.float64, copy=False)
+
+                counts[k] += vx.T @ vy
+                sum_x[k] += x0.T @ vy_f
+                sum_y[k] += vx_f.T @ y0
+                sum_x2[k] += (x0 * x0).T @ vy_f
+                sum_y2[k] += vx_f.T @ (y0 * y0)
+                sum_xy[k] += x0.T @ y0
+
+        if n_pair_chunks == 0:
+            raise ValueError(
+                "No unique neighbour pairs were found within max_distance."
+            )
+
+        rho = np.full(shape, np.nan, dtype=float)
+        valid_n = counts >= 3
+        n_float = counts.astype(float)
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            centered_x = sum_x2 - (sum_x * sum_x) / n_float
+            centered_y = sum_y2 - (sum_y * sum_y) / n_float
+
+        if correlation_type == "pearsonr":
+            scale_x = np.maximum(sum_x2, 1.0)
+            scale_y = np.maximum(sum_y2, 1.0)
+            tol_x = 64.0 * np.finfo(float).eps * scale_x
+            tol_y = 64.0 * np.finfo(float).eps * scale_y
+            nonconstant = (centered_x > tol_x) & (centered_y > tol_y)
+
+            with np.errstate(divide="ignore", invalid="ignore"):
+                numerator = sum_xy - (sum_x * sum_y) / n_float
+                denominator = np.sqrt(centered_x * centered_y)
+                valid = valid_n & nonconstant & (denominator > 0.0)
+                rho[valid] = numerator[valid] / denominator[valid]
+
+        else:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                denominator = np.sqrt(sum_x2 * sum_y2)
+                valid = (
+                    valid_n
+                    & np.isfinite(denominator)
+                    & (denominator > 0.0)
+                )
+                rho[valid] = sum_xy[valid] / denominator[valid]
+
+        finite = np.isfinite(rho)
+        rho[finite] = np.clip(rho[finite], -1.0, 1.0)
+        return h_full, counts, rho
+
+    source_chunks = [[] for _ in range(nmax)]
+    target_chunks = [[] for _ in range(nmax)]
+
+    for i_idx, j_idx, distances in _iter_unique_balltree_pairs(
+        coords,
+        distance_type,
+        max_distance,
+        bin_size,
+        balltree_leaf_size=balltree_leaf_size,
+        max_neighbors=max_neighbors,
+        query_chunk_size=query_chunk_size,
+    ):
+        n_pair_chunks += 1
+        bin_idx = np.floor(distances / float(bin_size)).astype(np.int64)
+        bin_idx = np.minimum(bin_idx, nmax - 1)
+
+        source = values[i_idx, :]
+        target = values[j_idx, :]
+
+        for k in np.unique(bin_idx):
+            use = bin_idx == k
+            source_chunks[k].append(source[use, :].copy())
+            target_chunks[k].append(target[use, :].copy())
+
+    if n_pair_chunks == 0:
+        raise ValueError(
+            "No unique neighbour pairs were found within max_distance."
+        )
+
+    counts = np.zeros(
+        (nmax, n_variables, n_variables), dtype=np.int64
+    )
+    rho = np.full(
+        (nmax, n_variables, n_variables), np.nan, dtype=float
+    )
+
+    for k in range(nmax):
+        if not source_chunks[k]:
+            continue
+
+        source = np.concatenate(source_chunks[k], axis=0)
+        target = np.concatenate(target_chunks[k], axis=0)
+
+        for a in range(n_variables):
+            x = source[:, a]
+            for b in range(n_variables):
+                y = target[:, b]
+                finite = np.isfinite(x) & np.isfinite(y)
+                counts[k, a, b] = int(np.count_nonzero(finite))
+                rho[k, a, b] = _safe_bin_correlation(
+                    spearmanr_bin,
+                    x[finite],
+                    y[finite],
+                    min_pairs=3,
+                )
+
+    return h_full, counts, rho
 
 def _binned_correlogram_from_precomputed_pairs(values1, values2, pair_geometry, correlation_fn):
     """
@@ -1101,75 +1731,128 @@ def _binned_correlogram_from_precomputed_pairs(values1, values2, pair_geometry, 
         rho_full[keep].reshape(-1, 1),  # valid rho
     )
 
-def _build_correlation_pair_arrays(values, coordinates, distance_type):
+def _build_correlation_pair_arrays(
+    values,
+    coordinates,
+    distance_type,
+    max_distance,
+    bin_size,
+    balltree_leaf_size=40,
+    max_neighbors=None,
+    query_chunk_size=512,
+):
     """
-    Build directional correlation pair arrays:
-        d = pair distances
-        x = values at site i
-        y = values at site j
+    Materialize retained unique auto-correlation pair arrays.
 
-    Uses all off-diagonal directional pairs (i,j), i != j, to preserve the
-    behaviour of the original correfit implementation.
+    This helper is primarily used by the pair bootstrap in `correfit`. The
+    normal non-bootstrap estimator uses streamed sufficient statistics and does
+    not retain the complete pair list.
+
+    Parameters
+    ----------
+    values : array_like, shape (n,)
+        Values observed at the sample locations.
+    coordinates : array_like
+        Coordinates interpreted according to `distance_type`.
+    distance_type : {'geographic', 'geographical', 'cartesian',
+                     'euclidean', 'angular'}
+        Lag metric.
+    max_distance : float
+        Maximum retained lag.
+    bin_size : float
+        Equal lag-bin width. The BallTree candidate radius is
+        ``max_distance + 0.5 * bin_size`` and final membership uses
+        `max_distance`.
+    balltree_leaf_size : int, default 40
+        BallTree leaf size.
+    max_neighbors : int or None, default None
+        Optional approximate nearest-forward-neighbour cap.
+    query_chunk_size : int, default 512
+        Number of source observations queried at once.
+
+    Returns
+    -------
+    d : ndarray
+        Distances of retained unique ``i < j`` pairs.
+    x : ndarray
+        Values at the source indices.
+    y : ndarray
+        Values at the target indices.
+
+    Notes
+    -----
+    With `max_neighbors=None`, every unique pair within `max_distance` is
+    retained. Unlike the streamed main estimator, this helper necessarily uses
+    memory proportional to the retained pair count.
     """
-    values = np.asarray(values, float)
-    coords = np.asarray(coordinates, float)
-    n = len(values)
-
-    if n < 2:
-        raise ValueError("Need at least 2 points to compute a correlogram.")
-
-    dt = str(distance_type).lower()
-
-    if dt == "geographic":
-        lat = coords[:, 0]
-        lon = coords[:, 1]
-        distance = np.asarray(
-            haversine_oq(lon, lat, lon, lat, radians=False, earth_rad=6371.227),
-            dtype=float
-        )
-
-    elif dt == "cartesian":
-        if coords.shape[1] != 2:
-            raise ValueError("cartesian requires coordinates shape (n,2): (x, y)")
-        dx = coords[:, None, 0] - coords[None, :, 0]
-        dy = coords[:, None, 1] - coords[None, :, 1]
-        distance = np.hypot(dx, dy)
-
-    elif dt == "euclidean":
-        diff = coords[:, None, :] - coords[None, :, :]
-        distance = np.linalg.norm(diff, axis=-1)
-
-    elif dt == "angular":
-        theta_deg = np.asarray(coords, float)
-        if theta_deg.ndim == 2:
-            if theta_deg.shape[1] != 1:
-                raise ValueError("angular distance requires a single angular coordinate per row.")
-        theta = np.radians(theta_deg.ravel())
-        cos_diff = np.cos(theta[:, None] - theta[None, :])
-        ang_rad = np.arccos(np.clip(cos_diff, -1.0, 1.0))
-        distance = np.degrees(ang_rad)
-
-    else:
+    values = np.asarray(values, dtype=float).ravel()
+    coords = np.asarray(coordinates, dtype=float)
+    if values.shape[0] != coords.shape[0]:
         raise ValueError(
-            "Invalid distance_type: choose 'geographic', 'cartesian', "
-            "'angular', or 'euclidean'"
+            "values and coordinates must contain the same number of rows."
         )
 
-    i_idx, j_idx = np.triu_indices(n, k=1)
+    distance_parts = []
+    x_parts = []
+    y_parts = []
 
-    d = distance[i_idx, j_idx]
-    x = values[i_idx]
-    y = values[j_idx]
+    for i_idx, j_idx, distances in _iter_unique_balltree_pairs(
+        coords,
+        distance_type,
+        max_distance,
+        bin_size,
+        balltree_leaf_size=balltree_leaf_size,
+        max_neighbors=max_neighbors,
+        query_chunk_size=query_chunk_size,
+    ):
+        distance_parts.append(distances)
+        x_parts.append(values[i_idx])
+        y_parts.append(values[j_idx])
 
-    return d, x, y
+    if not distance_parts:
+        raise ValueError(
+            "No unique neighbour pairs were found within max_distance."
+        )
+
+    return (
+        np.concatenate(distance_parts),
+        np.concatenate(x_parts),
+        np.concatenate(y_parts),
+    )
 
 def _binned_correlogram_from_pairs(d, x, y, bin_size, max_distance, correlation_fn, lag_repr="center"):
     """
-    Build full-bin and valid-bin correlogram arrays from pair lists.
+    Build full-bin and valid-bin correlogram arrays from materialized pairs.
 
-    Pair membership is defined by interval binning:
+    Pair membership is defined by equal-width interval binning:
+
         bin k contains distances in [k*bin_size, (k+1)*bin_size),
-    with the final bin capped at `max_distance`.
+
+    with the final retained bin capped at `max_distance` using the same small
+    floating-point tolerance as the BallTree pair search.
+
+    Parameters
+    ----------
+    d : array_like, shape (P,)
+        Pair distances.
+    x, y : array_like, shape (P,)
+        Elementwise source and target values for the same pairs.
+    bin_size : float
+        Equal lag-bin width.
+    max_distance : float
+        Maximum retained lag.
+    correlation_fn : callable
+        Bin-level correlation estimator.
+    lag_repr : {'center', 'edge', 'upper'}, default 'center'
+        Representative lag assigned to each bin.
+
+    Returns
+    -------
+    h_full, n_full, rho_full : ndarray, shape (B, 1)
+        Representative lag, finite-pair count, and empirical correlation for
+        every configured bin.
+    h_lag, n_obs, rho : ndarray, shape (k, 1)
+        Corresponding arrays restricted to bins with defined correlations.
     """
     nmax = int(np.ceil(float(max_distance) / float(bin_size)))
     if nmax <= 0:
@@ -1182,9 +1865,22 @@ def _binned_correlogram_from_pairs(d, x, y, bin_size, max_distance, correlation_
     if not (d.shape == x.shape == y.shape):
         raise ValueError("d, x, and y must have the same shape.")
 
-    mask = np.isfinite(d) & (d >= 0.0) & (d <= float(max_distance))
+    distance_limit = float(max_distance)
+    distance_tolerance = (
+        32.0 * np.finfo(float).eps * max(1.0, abs(distance_limit))
+    )
+
+    mask = (
+        np.isfinite(d)
+        & (d >= 0.0)
+        & (d <= distance_limit + distance_tolerance)
+    )
+
     if not np.any(mask):
-        raise ValueError("No pair distances fell into [0, max_distance]; check max_distance/bin_size.")
+        raise ValueError(
+            "No pair distances fell within max_distance; "
+            "check max_distance and bin_size."
+        )
 
     d_use = d[mask]
     x_use = x[mask]
@@ -1221,6 +1917,28 @@ def _binned_correlogram_from_pairs(d, x, y, bin_size, max_distance, correlation_
 
 
 def _bootstrap_summary(arr, qlo=2.5, qhi=97.5):
+    """
+    Summarize bootstrap curves while ignoring failed replicates.
+
+    Parameters
+    ----------
+    arr : array_like, shape (n_bootstrap, n_points)
+        Bootstrap samples. Rows containing no finite values are treated as
+        failed replicates and excluded from the summaries.
+    qlo, qhi : float, default 2.5 and 97.5
+        Lower and upper percentile levels.
+
+    Returns
+    -------
+    mean : ndarray
+        Pointwise finite-sample bootstrap mean.
+    lower : ndarray
+        Pointwise `qlo` percentile.
+    upper : ndarray
+        Pointwise `qhi` percentile.
+    n_success : int
+        Number of bootstrap rows containing at least one finite value.
+    """
     arr = np.asarray(arr, float)
     if arr.ndim == 1:
         arr = arr[None, :]
@@ -1311,144 +2029,107 @@ def _plot_correlation_model_piecewise(ax, x, y, params, color="k", lw=2.0, ls="-
             zorder=zorder, alpha=alpha_plot
         )
 
-def correfit(values, coordinates, distance_type, max_distance, bin_size,
-             correlation_type, model_type, weight_fn=None, weight_params=None,
-             max_lagfit_factor=2, fix_alpha=True, plot=False,
-             bootstrap=None, bootstrap_method="pair",
-             bootstrap_ci=(2.5, 97.5), random_state=None, lag_repr="center"):
+def _fit_correlation_from_binned_data(
+    h_full,
+    n_full,
+    rho_full,
+    model_type,
+    weight_fn=None,
+    weight_params=None,
+    max_lagfit_factor=2.0,
+    fix_alpha=True,
+    plot=False,
+    bin_size=None,
+    max_distance=None,
+    correlation_type="pearsonr",
+    experimental_label="Experimental",
+    y_label=None,
+):
     """
-    Estimate an empirical correlogram and fit a parametric correlation model.
+    Fit one correlation model from already-aggregated lag-bin ordinates.
+
+    This helper separates model fitting from pair construction. It is used by
+    `correfit`, `crosscorrefit`, and every component of
+    `multicrosscorrefit`, allowing the multicross workflow to construct spatial
+    pairs once and fit each component from its small binned arrays.
 
     Parameters
     ----------
-    values : array-like of float
-        Values observed at the sample locations.
-    coordinates : array-like
-        Coordinates of the sample locations.
-    distance_type : {'geographic', 'euclidean', 'cartesian', 'angular'}
-        Distance metric used to form lag bins.
-    max_distance : float
-        Maximum lag distance included in the empirical correlogram.
-    bin_size : float
-        Width of each lag bin.
-    lag_repr : {'center', 'edge', 'upper'}, default 'center'
-        Representative lag attached to each equal-width bin:
-        - 'center': midpoint of [k*bin_size, (k+1)*bin_size)
-        - 'edge'/'upper': upper edge of [k*bin_size, (k+1)*bin_size)
-
-        This affects the x-values used for plotting, weighting, and fitting, but
-        does not change which pairs fall into each bin.
-    correlation_type : {'pearsonr', 'uncentered pearsonr', 'spearman'}
-        Correlation estimator used within each lag bin.
+    h_full : array_like, shape (B,)
+        Representative lag for every bin.
+    n_full : array_like, shape (B,)
+        Number of unique spatial pairs with finite values for both variables
+        in every bin.
+    rho_full : array_like, shape (B,)
+        Empirical correlation for every bin. Undefined bins should be NaN.
     model_type : str
-        Name of the correlation kernel to fit.
-    weight_fn : str or None
-        Weighting scheme used in the weighted least-squares fit.
-    weight_params : dict, list, or None
-        Parameters used by the chosen weighting scheme.
-    max_lagfit_factor : float, default 2
-        Upper cap for range-like model parameters during fitting.
+        Correlation kernel name in `CORRELATION_MODELS`.
+    weight_fn : str or None, default None
+        Bin-level weighting scheme. None or ``'ols'`` gives equal weights.
+    weight_params : sequence, dict, or None, default None
+        Parameters passed to `compute_distance_weights`.
+    max_lagfit_factor : float or None, default 2.0
+        Upper range-bound multiplier used by `make_init_and_bounds`.
     fix_alpha : bool, default True
-        If True, fix `alpha=1` and fit a model without a nugget jump. If False,
-        estimate `alpha`.
+        If True, fix ``alpha=1``. If False, estimate the positive-lag scale in
+        ``(0, 1]``.
     plot : bool, default False
-        If True, plot the empirical correlogram and the fitted model.
-    bootstrap : int or None, default None
-        Number of bootstrap replicates. If None, no bootstrap is run.
-    bootstrap_method : {'pair', 'point'}, default 'pair'
-        Resampling scheme used for the bootstrap.
-    bootstrap_ci : tuple(float, float), default (2.5, 97.5)
-        Percentile interval used for the bootstrap confidence band.
-    random_state : int or None, default None
-        Seed for the random number generator used in the bootstrap.
-
+        If True, plot counts, empirical ordinates, and the fitted model.
+    bin_size : float or None, default None
+        Bin width used for bar width and the smooth-curve x limit.
+    max_distance : float or None, default None
+        Retained for internal call compatibility. Plotting follows the archived
+        behaviour and ends at the upper edge of the final valid lag bin.
+    correlation_type : str, default 'pearsonr'
+        Estimator label used on the y axis.
+    experimental_label : str, default 'Experimental'
+        Legend label for the empirical points.
+    y_label : str or None, default None
+        Optional y-axis label. If None, use the standard auto-correlation label.
     Returns
     -------
-    h_lag : ndarray
-        Representative lag values of the retained bins, according to `lag_repr`.
-    n_obs : ndarray
-        Number of directional pairs in each retained bin.
-    rho : ndarray
-        Empirical correlation in each retained bin.
+    h_lag : ndarray, shape (k, 1)
+        Representative lags of bins with defined correlations.
+    n_obs : ndarray, shape (k, 1)
+        Pair counts for the retained bins.
+    rho : ndarray, shape (k, 1)
+        Empirical correlations used in the fit.
     params : dict
-        Fitted model parameters. Bootstrap results are added here when requested.
+        Fitted public parameter dictionary.
     r2_wls : float
-        Weighted R² from the fitted model.
+        Weighted coefficient of determination.
     r2_ols : float
-        Ordinary R² from the fitted model.
+        Ordinary coefficient of determination.
 
     Notes
     -----
-    The fitted model always satisfies `rho(0)=1`. When `alpha < 1`, the model
-    includes a nugget-style jump between zero lag and the positive-lag branch.
-
-    For `distance_type='angular'`, the supplied angular coordinates are assumed to be in degrees.
+    No spatial pairs are constructed here. Consequently, fitting every
+    auto/cross component after a streamed matrix aggregation requires memory
+    proportional only to the number of lag bins.
     """
+    if model_type not in CORRELATION_MODELS:
+        raise ValueError(f"Invalid model_type: {model_type}")
 
-    values = np.asarray(values, float)
-    coords = np.asarray(coordinates, float)
-    n = len(values)
+    h_full = np.asarray(h_full, dtype=float).ravel()
+    n_full = np.asarray(n_full, dtype=float).ravel()
+    rho_full = np.asarray(rho_full, dtype=float).ravel()
 
-    if n < 2:
-        raise ValueError("Need at least 2 points to compute a correlogram.")
-
-    nmax = int(np.ceil(float(max_distance) / float(bin_size)))
-    if nmax <= 0:
-        raise ValueError("max_distance / bin_size must be > 0.")
-
-    # correlation estimator
-    if correlation_type == "uncentered pearsonr":
-        correlation_fn = pearsonr_uncen
-    elif correlation_type == "pearsonr":
-        correlation_fn = pearsonr_cen
-    elif correlation_type == "spearman":
-        correlation_fn = spearmanr_bin
-    else:
+    if not (h_full.shape == n_full.shape == rho_full.shape):
         raise ValueError(
-            "Invalid estimator: choose from 'uncentered pearsonr', 'pearsonr', or 'spearman'"
+            "h_full, n_full, and rho_full must have the same shape."
         )
 
-    # correlation model
-    if model_type == "exponential":
-        correlationmodel_fn = exponential
-    elif model_type == "cubic":
-        correlationmodel_fn = cubic
-    elif model_type == "powered_exponential":
-        correlationmodel_fn = powered_exponential
-    elif model_type == "matern":
-        correlationmodel_fn = matern
-    elif model_type == "gaussian":
-        correlationmodel_fn = gaussian
-    elif model_type == "spherical":
-        correlationmodel_fn = spherical
-    elif model_type == "damped_cosine_angle":
-        correlationmodel_fn = damped_cosine_angle
-    elif model_type == "angular_dissimilarity":
-        correlationmodel_fn = angular_dissimilarity
-    else:
+    keep = np.isfinite(h_full) & np.isfinite(rho_full) & (n_full >= 3)
+    if not np.any(keep):
         raise ValueError(
-            "Invalid Model: Choose from 'exponential', 'cubic', 'powered_exponential', "
-            "'matern', 'spherical', 'gaussian', 'damped_cosine_angle' or "
-            "'angular_dissimilarity'"
+            "No valid lag bins with at least three finite pairs and a defined "
+            "empirical correlation were found."
         )
 
-    # -------------------------------------------------
-    # main pair list and empirical correlogram
-    # -------------------------------------------------
-    d, x, y = _build_correlation_pair_arrays(values, coords, distance_type)
+    h_lag = h_full[keep].reshape(-1, 1)
+    n_obs = n_full[keep].reshape(-1, 1)
+    rho = rho_full[keep].reshape(-1, 1)
 
-    h_full, n_full, rho_full, h_lag, n_obs, rho = _binned_correlogram_from_pairs(
-        d, x, y, bin_size, max_distance, correlation_fn, lag_repr=lag_repr
-    )
-
-    if h_lag.size == 0:
-        raise ValueError(
-            "No valid lag bins with a defined empirical correlation were found. "
-            "Check the data, bin_size, max_distance, and minimum usable pairs per bin."
-        )
-    # -------------------------------------------------
-    # main fit
-    # -------------------------------------------------
     h = h_lag.ravel()
     g = rho.ravel()
     m = n_obs.ravel()
@@ -1457,154 +2138,489 @@ def correfit(values, coordinates, distance_type, max_distance, bin_size,
         weights = np.ones_like(h, dtype=float)
     else:
         if weight_params is None:
-            weight_params_fit = [0.25 * float(h.max()) if h.size else 1.0, 1.0]
+            weight_params_fit = [
+                0.25 * float(h.max()) if h.size else 1.0,
+                1.0,
+            ]
         elif isinstance(weight_params, dict):
-            b = weight_params.get("b", 0.25 * float(h.max()) if h.size else 1.0)
+            b = weight_params.get(
+                "b", 0.25 * float(h.max()) if h.size else 1.0
+            )
             alpha = weight_params.get("alpha", 1.0)
             weight_params_fit = [b, alpha]
         else:
             weight_params_fit = weight_params
 
         weights = compute_distance_weights(
-            h, m, weight_type=weight_fn, weight_params=weight_params_fit
+            h,
+            m,
+            weight_type=weight_fn,
+            weight_params=weight_params_fit,
         )
 
+    model_fn = CORRELATION_MODELS[model_type]
     x0, bounds = make_init_and_bounds(
-        model_type, h, g, xmax_factor=max_lagfit_factor, fix_alpha=fix_alpha
+        model_type,
+        h,
+        g,
+        xmax_factor=max_lagfit_factor,
+        fix_alpha=fix_alpha,
     )
 
-    res = minimize(
-        fun=lambda th: objective_func(th, h, g, weights, correlationmodel_fn),
+    result = minimize(
+        fun=lambda theta: objective_func(
+            theta, h, g, weights, model_fn
+        ),
         x0=x0,
         bounds=bounds,
     )
-    if not res.success:
-        raise RuntimeError(f"Correlation-model optimization failed: {res.message}")
-    theta_hat = np.asarray(res.x, float)
+    if not result.success:
+        raise RuntimeError(
+            f"Correlation-model optimization failed: {result.message}"
+        )
 
-    # Enforce fixed parameters exactly after optimization
+    theta_hat = np.asarray(result.x, dtype=float)
     if fix_alpha:
         theta_hat[-1] = 1.0
 
-    g_fit_bins = correlationmodel_fn(h, *theta_hat)
-    r2_wls = r2_score_weighted(g, g_fit_bins, w=weights)
-    r2_ols = r2_score_weighted(g, g_fit_bins, w=None)
-
+    fitted_bins = model_fn(h, *theta_hat)
+    r2_wls = r2_score_weighted(g, fitted_bins, w=weights)
+    r2_ols = r2_score_weighted(g, fitted_bins, w=None)
     params = pack_params(model_type, theta_hat)
-    params.pop("bootstrap", None)
-    param_keys = list(params.keys())
 
-    xlag_fit = np.linspace(0.0, float(np.max(h_lag[:, 0]) + bin_size / 2.0), 1000)
-    rho_pred = correlationmodel_fn(xlag_fit, *theta_hat)
+    if plot:
+        if bin_size is None:
+            if h_full.size > 1:
+                bin_size_plot = float(np.nanmedian(np.diff(h_full)))
+            else:
+                bin_size_plot = 1.0
+        else:
+            bin_size_plot = float(bin_size)
 
-    # -------------------------------------------------
-    # bootstrap
-    # -------------------------------------------------
+        x_plot_max = float(
+            np.max(h_lag[:, 0]) + 0.5 * bin_size_plot
+        )
+
+        xlag_fit = np.linspace(0.0, x_plot_max, 1000)
+        rho_pred = model_fn(xlag_fit, *theta_hat)
+
+        fig = plt.figure(figsize=(12, 7), dpi=200)
+        gs_plot = gridspec.GridSpec(2, 1, height_ratios=[1, 3])
+
+        ax0 = plt.subplot(gs_plot[0])
+        ax0.bar(
+            h_lag[:, 0],
+            n_obs[:, 0],
+            edgecolor="black",
+            align="center",
+            width=0.5 * bin_size_plot,
+        )
+        ax0.grid(which="minor")
+        yt = ax0.get_yticks()
+        if yt.size > 1:
+            ax0.set_yticks(yt[1:])
+
+        ax1 = plt.subplot(gs_plot[1], sharex=ax0)
+        ax1.plot(
+            h_lag[:, 0],
+            rho[:, 0],
+            "o",
+            markeredgecolor="black",
+            color="tab:blue",
+            label=experimental_label,
+            zorder=5,
+        )
+
+        _plot_correlation_model_piecewise(
+            ax1,
+            xlag_fit,
+            rho_pred,
+            params=params,
+            color="k",
+            lw=2.0,
+            ls="-",
+            label=(
+                r"Model, $R^2$ (WLS|OLS) = %.2f|%.2f"
+                % (r2_wls, r2_ols)
+            ),
+            zorder=4,
+        )
+
+        ax1.axhline(0.0, color="k", lw=1.0, ls="--", alpha=0.7)
+        plt.setp(ax0.get_xticklabels(), visible=False)
+        ax0.set_ylabel("Number of Lags, N", labelpad=22)
+        ax0.set_ylim(0, max(n_obs[:, 0]) if n_obs.size else 1)
+        ax1.legend(loc="lower left")
+        ax1.set_xticks(h_lag[:, 0])
+
+        num_ticks = len(h_lag[:, 0])
+        if num_ticks <= 30:
+            step = 1
+        elif num_ticks <= 50:
+            step = 2
+        elif num_ticks <= 70:
+            step = 3
+        elif num_ticks <= 90:
+            step = 4
+        else:
+            step = max(1, num_ticks // 20)
+
+        for tick_index, label in enumerate(ax1.get_xticklabels()):
+            if tick_index % step != 0:
+                label.set_visible(False)
+
+        ax0.xaxis.grid(True, which="major", linestyle="--")
+        ax1.xaxis.grid(True, which="major", linestyle="--")
+        ax1.set_yticks(
+            [-1.00, -0.75, -0.50, -0.25, 0.00,
+             0.25, 0.50, 0.75, 1.00]
+        )
+        ax1.set_xlim(0.0, x_plot_max)
+        ax1.set_ylim(-1.0, 1.0)
+        if y_label is None:
+            y_label = (
+                rf"Correlation Coefficient, $\rho$ ({correlation_type})"
+            )
+        ax1.set_ylabel(y_label)
+        ax1.set_xlabel("lag distance")
+        plt.subplots_adjust(hspace=0.0)
+        plt.show()
+        plt.close(fig)
+
+    return h_lag, n_obs, rho, params, r2_wls, r2_ols
+
+
+def correfit(
+    values,
+    coordinates,
+    distance_type,
+    max_distance,
+    bin_size,
+    correlation_type,
+    model_type,
+    weight_fn=None,
+    weight_params=None,
+    max_lagfit_factor=2,
+    fix_alpha=True,
+    plot=False,
+    bootstrap=None,
+    bootstrap_method="pair",
+    bootstrap_ci=(2.5, 97.5),
+    random_state=None,
+    lag_repr="center",
+    balltree_leaf_size=40,
+    max_neighbors=None,
+    query_chunk_size=512,
+):
+    """
+    Estimate an empirical correlogram and fit a parametric correlation model.
+
+    Spatial pairs are generated with a chunked BallTree radius search rather
+    than an ``n x n`` distance matrix. The candidate radius is
+
+        max_distance + 0.5 * bin_size,
+
+    followed by a floating-point-tolerant check against `max_distance`. With
+    `max_neighbors=None`, every unique pair satisfying ``i < j`` and
+    ``distance <= max_distance`` is retained. `query_chunk_size` changes only
+    temporary query memory and does not change the result.
+
+    Centered and uncentered Pearson correlations are accumulated from exact
+    per-bin sufficient statistics, so their persistent pair-processing memory is
+    ``O(B)`` for ``B`` bins. Exact Spearman correlation must retain paired values
+    by bin to assign ranks and therefore uses memory proportional to the retained
+    pair count, although the distance search itself remains chunked.
+
+    Parameters
+    ----------
+    values : array_like, shape (n,)
+        Values observed at the sample locations.
+    coordinates : array_like
+        Sample coordinates.
+
+        - ``geographic`` or ``geographical``: ``(latitude, longitude)`` in degrees.
+        - ``cartesian``: ``(x, y)``.
+        - ``euclidean``: one or more coordinates in a common linear system.
+        - ``angular``: one angle in degrees per observation.
+    distance_type : {'geographic', 'geographical', 'euclidean',
+                     'cartesian', 'angular'}
+        Distance metric used to form lag bins.
+    max_distance : float
+        Maximum lag retained in the empirical correlogram.
+    bin_size : float
+        Width of the equal lag bins, in the same units as `max_distance`.
+    correlation_type : {'pearsonr', 'uncentered pearsonr', 'spearman'}
+        Correlation estimator used within each lag bin.
+    model_type : {'spherical', 'exponential', 'gaussian', 'cubic',
+                  'powered_exponential', 'matern', 'damped_cosine_angle',
+                  'angular_dissimilarity'}
+        Correlation kernel fitted to the empirical ordinates.
+    weight_fn : str or None, default None
+        Weighting scheme used in the weighted least-squares fit. None or
+        ``'ols'`` gives equal bin weights.
+    weight_params : dict, sequence, or None, default None
+        Parameters for `compute_distance_weights`. Sequence order is
+        ``[b, alpha]``; dictionary keys are ``{'b', 'alpha'}``.
+    max_lagfit_factor : float, default 2
+        Upper range-bound multiplier passed to `make_init_and_bounds`.
+    fix_alpha : bool, default True
+        If True, fix ``alpha=1``. If False, estimate the positive-lag scale in
+        ``(0, 1]`` and allow a nugget-style jump from ``rho(0)=1``.
+    plot : bool, default False
+        If True, plot lag counts, empirical correlations, the fitted model, and
+        bootstrap curves when requested.
+    bootstrap : int or None, default None
+        Number of bootstrap replicates. None disables bootstrapping.
+    bootstrap_method : {'pair', 'point'}, default 'pair'
+        Resampling scheme.
+
+        - ``pair`` materializes and resamples the retained unique spatial pairs
+          satisfying the maximum-lag criterion. This requires memory
+          proportional to the retained pair count.
+
+          This differs intentionally from the archived dense implementation,
+          which resampled all possible spatial pairs before removing pairs beyond
+          `max_distance`. The revised method bootstraps the actual pair dataset
+          used by the correlogram and avoids materializing irrelevant long-lag
+          pairs.
+        - ``point`` resamples observations and recomputes each empirical
+          correlogram with the streamed algorithm.
+    bootstrap_ci : tuple(float, float), default (2.5, 97.5)
+        Lower and upper percentile bounds for bootstrap summaries.
+    random_state : int or None, default None
+        Seed used by the bootstrap random-number generator.
+    lag_repr : {'center', 'edge', 'upper'}, default 'center'
+        Representative lag attached to each equal-width bin. This changes the
+        x-axis used for fitting and plotting but not pair membership.
+    balltree_leaf_size : int, default 40
+        BallTree leaf size for every supported distance type.
+    max_neighbors : int or None, default None
+        Optional nearest-forward-neighbour cap per source observation. None
+        retains all unique pairs within `max_distance`. A positive value gives an
+        approximate, potentially row-order-dependent correlogram.
+    query_chunk_size : int, default 512
+        Number of source observations submitted to each radius query. Lower
+        values reduce peak neighbour-query memory without losing pairs when
+        `max_neighbors=None`.
+
+    Returns
+    -------
+    h_lag : ndarray, shape (k, 1)
+        Representative lags of bins with defined empirical correlations.
+    n_obs : ndarray, shape (k, 1)
+        Pairwise-finite pair counts for the retained bins.
+    rho : ndarray, shape (k, 1)
+        Empirical correlations used in the model fit.
+    params : dict
+        Fitted model parameters. When bootstrapping is requested, the dictionary
+        also contains a ``'bootstrap'`` entry with samples and summaries.
+    r2_wls : float
+        Weighted coefficient of determination.
+    r2_ols : float
+        Ordinary coefficient of determination.
+
+    Notes
+    -----
+    The fitted model satisfies ``rho(0)=1``. When ``alpha < 1``, its positive-lag
+    limit is ``rho(0+) = alpha``.
+
+    Unique-pair orientation is identical to the finalized variogram workflow:
+    for each pair, source values use the smaller row index and target values use
+    the larger row index. Unlike a semivariance contribution, a Pearson or
+    Spearman coefficient formed from these endpoint vectors is not invariant to
+    arbitrary dataframe row permutations. Preserve a stable row order when
+    comparing fits.
+    """
+    values = np.asarray(values, dtype=float).ravel()
+    coords = np.asarray(coordinates, dtype=float)
+    correlation_type = str(correlation_type).lower().strip()
+
+    if values.shape[0] != coords.shape[0]:
+        raise ValueError(
+            "values and coordinates must contain the same number of rows."
+        )
+    if values.size < 2:
+        raise ValueError("Need at least two points to compute a correlogram.")
+    if model_type not in CORRELATION_MODELS:
+        raise ValueError(f"Invalid model_type: {model_type}")
+
+    h_full, n_matrix, rho_matrix = _stream_correlation_matrix(
+        values,
+        coords,
+        distance_type,
+        max_distance,
+        bin_size,
+        correlation_type,
+        lag_repr=lag_repr,
+        balltree_leaf_size=balltree_leaf_size,
+        max_neighbors=max_neighbors,
+        query_chunk_size=query_chunk_size,
+    )
+    n_full = n_matrix[:, 0, 0]
+    rho_full = rho_matrix[:, 0, 0]
+
+    h_lag, n_obs, rho, params, r2_wls, r2_ols = (
+        _fit_correlation_from_binned_data(
+            h_full,
+            n_full,
+            rho_full,
+            model_type=model_type,
+            weight_fn=weight_fn,
+            weight_params=weight_params,
+            max_lagfit_factor=max_lagfit_factor,
+            fix_alpha=fix_alpha,
+            plot=False,
+            bin_size=bin_size,
+            max_distance=max_distance,
+            correlation_type=correlation_type,
+        )
+    )
+
+    theta_hat = np.asarray(theta_from_params(params, model_type), dtype=float)
+    xlag_fit = np.linspace(
+        0.0,
+        float(np.max(h_lag[:, 0]) + 0.5 * float(bin_size)),
+        1000,
+    )
+    model_fn = CORRELATION_MODELS[model_type]
+    rho_pred = model_fn(xlag_fit, *theta_hat)
+
     boot = None
     if bootstrap is not None:
         n_boot = int(bootstrap)
         if n_boot < 1:
             raise ValueError("bootstrap must be None or a positive integer.")
 
-        method = str(bootstrap_method).lower()
+        method = str(bootstrap_method).lower().strip()
         if method not in {"pair", "point"}:
             raise ValueError("bootstrap_method must be 'pair' or 'point'.")
 
         qlo, qhi = map(float, bootstrap_ci)
         if not (0.0 <= qlo < qhi <= 100.0):
-            raise ValueError("bootstrap_ci must satisfy 0 <= low < high <= 100.")
+            raise ValueError(
+                "bootstrap_ci must satisfy 0 <= low < high <= 100."
+            )
 
         rng = np.random.default_rng(random_state)
+        rho_boot = np.full((n_boot, h_full.size), np.nan, dtype=float)
+        model_boot = np.full(
+            (n_boot, xlag_fit.size), np.nan, dtype=float
+        )
 
-        rho_boot = np.full((n_boot, h_full.shape[0]), np.nan, dtype=float)
-        model_boot = np.full((n_boot, xlag_fit.size), np.nan, dtype=float)
-
-        param_boot = {k: np.full(n_boot, np.nan, dtype=float) for k in param_keys}
+        param_keys = [
+            key for key, value in params.items() if np.isscalar(value)
+        ]
+        param_boot = {
+            key: np.full(n_boot, np.nan, dtype=float)
+            for key in param_keys
+        }
         r2_wls_boot = np.full(n_boot, np.nan, dtype=float)
         r2_ols_boot = np.full(n_boot, np.nan, dtype=float)
 
-        for b_ix in range(n_boot):
+        if method == "pair":
+            d_pair, x_pair, y_pair = _build_correlation_pair_arrays(
+                values,
+                coords,
+                distance_type,
+                max_distance,
+                bin_size,
+                balltree_leaf_size=balltree_leaf_size,
+                max_neighbors=max_neighbors,
+                query_chunk_size=query_chunk_size,
+            )
+
+        for bootstrap_index in range(n_boot):
             try:
-                # --------------------------
-                # resample
-                # --------------------------
                 if method == "pair":
-                    draw = rng.integers(0, d.size, size=d.size)
-                    d_b = d[draw]
-                    x_b = x[draw]
-                    y_b = y[draw]
-
-                elif method == "point":
-                    point_draw = rng.integers(0, n, size=n)
-                    values_b = values[point_draw]
-                    coords_b = coords[point_draw]
-
-                    d_b, x_b, y_b = _build_correlation_pair_arrays(
-                        values_b, coords_b, distance_type
+                    draw = rng.integers(
+                        0, d_pair.size, size=d_pair.size
                     )
+                    (
+                        h_full_b,
+                        n_full_b,
+                        rho_full_b,
+                        _,
+                        _,
+                        _,
+                    ) = _binned_correlogram_from_pairs(
+                        d_pair[draw],
+                        x_pair[draw],
+                        y_pair[draw],
+                        bin_size,
+                        max_distance,
+                        (
+                            pearsonr_uncen
+                            if correlation_type == "uncentered pearsonr"
+                            else pearsonr_cen
+                            if correlation_type == "pearsonr"
+                            else spearmanr_bin
+                        ),
+                        lag_repr=lag_repr,
+                    )
+                    n_full_b = n_full_b.ravel()
+                    rho_full_b = rho_full_b.ravel()
 
-                # --------------------------
-                # empirical correlogram
-                # --------------------------
-                h_full_b, n_full_b, rho_full_b, h_lag_b, n_obs_b, rho_b = _binned_correlogram_from_pairs(
-                    d_b, x_b, y_b, bin_size, max_distance, correlation_fn, lag_repr=lag_repr
-                )
-
-                rho_boot[b_ix, :] = rho_full_b.ravel()
-
-                # --------------------------
-                # fit model
-                # --------------------------
-                h_b = h_lag_b.ravel()
-                g_b = rho_b.ravel()
-                m_b = n_obs_b.ravel()
-
-                if weight_fn is None or str(weight_fn).lower() == "ols":
-                    weights_b = np.ones_like(h_b, dtype=float)
                 else:
-                    if weight_params is None:
-                        weight_params_b = [0.25 * float(h_b.max()) if h_b.size else 1.0, 1.0]
-                    elif isinstance(weight_params, dict):
-                        wb = weight_params.get("b", 0.25 * float(h_b.max()) if h_b.size else 1.0)
-                        wa = weight_params.get("alpha", 1.0)
-                        weight_params_b = [wb, wa]
-                    else:
-                        weight_params_b = weight_params
-
-                    weights_b = compute_distance_weights(
-                        h_b, m_b, weight_type=weight_fn, weight_params=weight_params_b
+                    point_draw = rng.integers(
+                        0, values.size, size=values.size
                     )
+                    h_full_b, n_matrix_b, rho_matrix_b = (
+                        _stream_correlation_matrix(
+                            values[point_draw],
+                            coords[point_draw],
+                            distance_type,
+                            max_distance,
+                            bin_size,
+                            correlation_type,
+                            lag_repr=lag_repr,
+                            balltree_leaf_size=balltree_leaf_size,
+                            max_neighbors=max_neighbors,
+                            query_chunk_size=query_chunk_size,
+                        )
+                    )
+                    n_full_b = n_matrix_b[:, 0, 0]
+                    rho_full_b = rho_matrix_b[:, 0, 0]
 
-                x0_b, bounds_b = make_init_and_bounds(
-                    model_type, h_b, g_b, xmax_factor=max_lagfit_factor, fix_alpha=fix_alpha
+                rho_boot[bootstrap_index, :] = rho_full_b
+
+                fit_b = _fit_correlation_from_binned_data(
+                    h_full_b,
+                    n_full_b,
+                    rho_full_b,
+                    model_type=model_type,
+                    weight_fn=weight_fn,
+                    weight_params=weight_params,
+                    max_lagfit_factor=max_lagfit_factor,
+                    fix_alpha=fix_alpha,
+                    plot=False,
+                    bin_size=bin_size,
+                    max_distance=max_distance,
+                    correlation_type=correlation_type,
                 )
+                h_b, _, rho_b, params_b, r2w_b, r2o_b = fit_b
 
-                res_b = minimize(
-                    fun=lambda th: objective_func(th, h_b, g_b, weights_b, correlationmodel_fn),
-                    x0=x0_b,
-                    bounds=bounds_b,
+                theta_b = theta_from_params(params_b, model_type)
+                model_boot[bootstrap_index, :] = model_fn(
+                    xlag_fit, *theta_b
                 )
-                if not res_b.success:
-                    continue
-                theta_b = np.asarray(res_b.x, float)
-                if fix_alpha:
-                    theta_b[-1] = 1.0
+                r2_wls_boot[bootstrap_index] = r2w_b
+                r2_ols_boot[bootstrap_index] = r2o_b
 
-                model_boot[b_ix, :] = correlationmodel_fn(xlag_fit, *theta_b)
-
-                g_fit_b = correlationmodel_fn(h_b, *theta_b)
-                r2_wls_boot[b_ix] = r2_score_weighted(g_b, g_fit_b, w=weights_b)
-                r2_ols_boot[b_ix] = r2_score_weighted(g_b, g_fit_b, w=None)
-
-                p_b = pack_params(model_type, theta_b)
-                for k in param_keys:
-                    param_boot[k][b_ix] = p_b[k]
+                for key in param_keys:
+                    param_boot[key][bootstrap_index] = params_b[key]
 
             except Exception:
                 continue
 
-        rho_mean, rho_q05, rho_q95, n_rho_success = _bootstrap_summary(rho_boot, qlo, qhi)
-        model_mean, model_q05, model_q95, n_model_success = _bootstrap_summary(model_boot, qlo, qhi)
+        rho_mean, rho_q05, rho_q95, n_rho_success = _bootstrap_summary(
+            rho_boot, qlo, qhi
+        )
+        (
+            model_mean,
+            model_q05,
+            model_q95,
+            n_model_success,
+        ) = _bootstrap_summary(model_boot, qlo, qhi)
 
         boot = {
             "n_bootstrap": n_boot,
@@ -1613,8 +2629,8 @@ def correfit(values, coordinates, distance_type, max_distance, bin_size,
             "random_state": random_state,
             "successful_rho_bootstrap": n_rho_success,
             "successful_model_bootstrap": n_model_success,
-            "h_lag_full": h_full[:, 0].copy(),
-            "n_obs_full": n_full[:, 0].copy(),
+            "h_lag_full": h_full.copy(),
+            "n_obs_full": n_full.copy(),
             "rho_samples": rho_boot,
             "rho_mean": rho_mean,
             "rho_q05": rho_q05,
@@ -1628,21 +2644,19 @@ def correfit(values, coordinates, distance_type, max_distance, bin_size,
             "r2_wls_samples": r2_wls_boot,
             "r2_ols_samples": r2_ols_boot,
         }
-
-    if boot is not None:
         params["bootstrap"] = boot
 
-    # -------------------------------------------------
-    # plot
-    # -------------------------------------------------
     if plot:
         fig = plt.figure(figsize=(12, 7), dpi=200)
         gs_plot = gridspec.GridSpec(2, 1, height_ratios=[1, 3])
 
         ax0 = plt.subplot(gs_plot[0])
         ax0.bar(
-            h_lag[:, 0], n_obs[:, 0],
-            edgecolor="black", align="center", width=bin_size / 2.0
+            h_lag[:, 0],
+            n_obs[:, 0],
+            edgecolor="black",
+            align="center",
+            width=0.5 * float(bin_size),
         )
         ax0.grid(which="minor")
         yt = ax0.get_yticks()
@@ -1650,40 +2664,39 @@ def correfit(values, coordinates, distance_type, max_distance, bin_size,
             ax0.set_yticks(yt[1:])
 
         ax1 = plt.subplot(gs_plot[1], sharex=ax0)
-
-        # experimental points
         ax1.plot(
-            h_lag[:, 0], rho[:, 0],
-            "o", markeredgecolor="black", color="tab:blue",
-            label="Experimental", zorder=5
+            h_lag[:, 0],
+            rho[:, 0],
+            "o",
+            markeredgecolor="black",
+            color="tab:blue",
+            label="Experimental",
+            zorder=5,
         )
 
-        # bootstrap fitted curves + mean + CI
         if boot is not None:
             first = True
-            alpha_samples = None
+            alpha_samples = np.asarray(
+                boot["param_samples"].get("alpha", []), dtype=float
+            )
 
-            if "param_samples" in boot:
-                if "alpha" in boot["param_samples"]:
-                    alpha_samples = np.asarray(boot["param_samples"]["alpha"], float)
-                elif ("c0" in boot["param_samples"]) and ("b" in boot["param_samples"]):
-                    c0_s = np.asarray(boot["param_samples"]["c0"], float)
-                    b_s = np.asarray(boot["param_samples"]["b"], float)
-                    s2_s = c0_s + b_s
-                    alpha_samples = np.where(s2_s > 0.0, c0_s / s2_s, np.nan)
-
-            for i, yb in enumerate(boot["model_samples"]):
-                if not np.any(np.isfinite(yb)):
+            for sample_index, sample_curve in enumerate(
+                boot["model_samples"]
+            ):
+                if not np.any(np.isfinite(sample_curve)):
                     continue
 
                 alpha_i = 1.0
-                if alpha_samples is not None and i < len(alpha_samples) and np.isfinite(alpha_samples[i]):
-                    alpha_i = float(alpha_samples[i])
+                if (
+                    sample_index < alpha_samples.size
+                    and np.isfinite(alpha_samples[sample_index])
+                ):
+                    alpha_i = float(alpha_samples[sample_index])
 
                 _plot_correlation_model_piecewise(
                     ax1,
                     xlag_fit,
-                    yb,
+                    sample_curve,
                     params={"alpha": alpha_i},
                     color="0.7",
                     lw=0.8,
@@ -1693,55 +2706,45 @@ def correfit(values, coordinates, distance_type, max_distance, bin_size,
                     alpha_plot=0.20,
                     show_zero_point=False,
                 )
-
                 first = False
 
-            alpha_band = 1.0
-            if alpha_samples is not None and np.any(np.isfinite(alpha_samples)):
-                alpha_band = float(np.nanmean(alpha_samples))
+            alpha_band = (
+                float(np.nanmean(alpha_samples))
+                if np.any(np.isfinite(alpha_samples))
+                else 1.0
+            )
+            has_nugget_band = alpha_band < (1.0 - 1e-12)
 
-            has_nugget_band = np.isfinite(alpha_band) and (alpha_band < (1.0 - 1e-12))
-
-            if np.any(np.isfinite(boot["model_q05"])) and np.any(np.isfinite(boot["model_q95"])):
-                if has_nugget_band:
-                    pos = xlag_fit > 0
-                    ax1.fill_between(
-                        xlag_fit[pos],
-                        boot["model_q05"][pos],
-                        boot["model_q95"][pos],
-                        color="tab:orange",
-                        alpha=0.20,
-                        label=f"Bootstrap {boot['ci'][0]:g}-{boot['ci'][1]:g}% CI",
-                        zorder=2
-                    )
-                else:
-                    ax1.fill_between(
-                        xlag_fit,
-                        boot["model_q05"],
-                        boot["model_q95"],
-                        color="tab:orange",
-                        alpha=0.20,
-                        label=f"Bootstrap {boot['ci'][0]:g}-{boot['ci'][1]:g}% CI",
-                        zorder=2
-                    )
+            if (
+                np.any(np.isfinite(boot["model_q05"]))
+                and np.any(np.isfinite(boot["model_q95"]))
+            ):
+                band_mask = xlag_fit > 0.0 if has_nugget_band else slice(None)
+                ax1.fill_between(
+                    xlag_fit[band_mask],
+                    boot["model_q05"][band_mask],
+                    boot["model_q95"][band_mask],
+                    color="tab:orange",
+                    alpha=0.20,
+                    label=(
+                        f"Bootstrap {boot['ci'][0]:g}-{boot['ci'][1]:g}% CI"
+                    ),
+                    zorder=2,
+                )
 
             if np.any(np.isfinite(boot["model_mean"])):
-                boot_mean_params = {"alpha": float(alpha_band)} if np.isfinite(alpha_band) else {"alpha": 1.0}
-
                 _plot_correlation_model_piecewise(
                     ax1,
                     xlag_fit,
                     boot["model_mean"],
-                    params=boot_mean_params,
+                    params={"alpha": alpha_band},
                     color="tab:orange",
                     lw=2.0,
                     ls="-",
                     label="Bootstrap mean",
-                    zorder=3
+                    zorder=3,
                 )
 
-
-        # main fitted curve
         _plot_correlation_model_piecewise(
             ax1,
             xlag_fit,
@@ -1750,26 +2753,21 @@ def correfit(values, coordinates, distance_type, max_distance, bin_size,
             color="k",
             lw=2.0,
             ls="-",
-            label=r"Model, $R^2$ (WLS|OLS) = %.2f|%.2f" % (r2_wls, r2_ols),
-            zorder=4
+            label=(
+                r"Model, $R^2$ (WLS|OLS) = %.2f|%.2f"
+                % (r2_wls, r2_ols)
+            ),
+            zorder=4,
         )
 
         ax1.axhline(0.0, color="k", lw=1.0, ls="--", alpha=0.7)
         plt.setp(ax0.get_xticklabels(), visible=False)
-
-        yticks = ax1.yaxis.get_major_ticks()
-        if yticks:
-            yticks[-1].label1.set_visible(True)
-
         ax0.set_ylabel("Number of Lags, N", labelpad=22)
-        ax0.set_ylim(0, max(n_obs[:, 0]))
-
+        ax0.set_ylim(0, max(n_obs[:, 0]) if n_obs.size else 1)
         ax1.legend(loc="lower left")
-
         ax1.set_xticks(h_lag[:, 0])
 
         num_ticks = len(h_lag[:, 0])
-
         if num_ticks <= 30:
             step = 1
         elif num_ticks <= 50:
@@ -1781,142 +2779,212 @@ def correfit(values, coordinates, distance_type, max_distance, bin_size,
         else:
             step = max(1, num_ticks // 20)
 
-        for i, label in enumerate(ax1.get_xticklabels()):
-            if i % step != 0:
+        for tick_index, label in enumerate(ax1.get_xticklabels()):
+            if tick_index % step != 0:
                 label.set_visible(False)
 
         ax0.xaxis.grid(True, which="major", linestyle="--")
         ax1.xaxis.grid(True, which="major", linestyle="--")
-        ax1.set_yticks([-1.00, -0.75, -0.50, -0.25, 0.00, 0.25, 0.50, 0.75, 1.00])
-
-        ax1.set_xlim(0, float(np.max(h_lag[:, 0]) + bin_size / 2.0))
-        ax1.set_ylim(-1, 1)
-        ax1.set_ylabel(r"Correlation Coefficient, $\rho$ (%s)" % correlation_type)
+        ax1.set_yticks(
+            [-1.00, -0.75, -0.50, -0.25, 0.00,
+             0.25, 0.50, 0.75, 1.00]
+        )
+        ax1.set_xlim(0.0, float(xlag_fit[-1]))
+        ax1.set_ylim(-1.0, 1.0)
+        ax1.set_ylabel(
+            rf"Correlation coefficient, $\rho$ ({correlation_type})"
+        )
         ax1.set_xlabel("lag distance")
         plt.subplots_adjust(hspace=0.0)
         plt.show()
+        plt.close(fig)
 
     return h_lag, n_obs, rho, params, r2_wls, r2_ols
 
 # Main Function: correfitmulti
-def correfitmulti(df, values_col, index_col, coord_cols, distance_type,
-                  max_distance, bin_size, correlation_type, model_type,
-                  weight_fn=None, weight_params=None, max_lagfit_factor=2.0,
-                  fix_alpha=True, plot_single=False, plot_summary=False,
-                  lag_repr="center"):
+def correfitmulti(
+    df,
+    values_col,
+    index_col,
+    coord_cols,
+    distance_type,
+    max_distance,
+    bin_size,
+    correlation_type,
+    model_type,
+    weight_fn=None,
+    weight_params=None,
+    max_lagfit_factor=2.0,
+    fix_alpha=True,
+    plot_single=False,
+    plot_summary=False,
+    lag_repr="center",
+    balltree_leaf_size=40,
+    max_neighbors=None,
+    query_chunk_size=512,
+):
     """
-    Fit a correlogram separately for each group in a dataframe.
+    Fit one correlogram for every group in a dataframe.
+
+    Each group is passed to `correfit`, which uses the same chunked BallTree
+    unique-pair algorithm as the single-fit workflow. All groups share one
+    equal-width lag grid, allowing empirical correlations and pair counts to be
+    returned as aligned wide tables.
 
     Parameters
     ----------
     df : pandas.DataFrame
-        Input dataframe containing values, group IDs, and coordinates.
+        Input table containing values, group identifiers, and coordinates.
     values_col : str
         Column containing the values to correlate.
     index_col : str
-        Column used to define independent groups.
-    coord_cols : list or tuple
-        Coordinate columns used to compute lag distances.
-    distance_type : {'geographic', 'euclidean', 'cartesian', 'angular'}
-        Distance metric used to form lag bins.
+        Column defining independent groups.
+    coord_cols : sequence of str or str
+        Coordinate columns interpreted according to `distance_type`.
+    distance_type : {'geographic', 'geographical', 'cartesian',
+                     'euclidean', 'angular'}
+        Lag metric passed to `correfit`.
     max_distance : float
-        Maximum lag distance included in each fit.
+        Maximum lag retained within every group.
     bin_size : float
-        Width of each lag bin.
+        Equal lag-bin width.
     correlation_type : {'pearsonr', 'uncentered pearsonr', 'spearman'}
-        Correlation estimator used within each lag bin.
+        Bin-level correlation estimator.
     model_type : str
-        Name of the correlation kernel to fit.
-    weight_fn : str or None, optional
-        Weighting scheme used in the fit.
-    weight_params : dict or list, optional
-        Parameters used by the weighting scheme.
+        Correlation model fitted in every group.
+    weight_fn : str or None, default None
+        Bin weighting scheme.
+    weight_params : dict, sequence, or None, default None
+        Parameters passed to `compute_distance_weights`.
     max_lagfit_factor : float, default 2.0
-        Upper cap for range-like model parameters.
+        Upper range-bound multiplier.
     fix_alpha : bool, default True
-        If True, fit without a nugget jump. If False, estimate `alpha`.
+        If True, fix ``alpha=1`` in every group.
     plot_single : bool, default False
-        If True, plot each group fit as it is computed.
+        If True, display each group fit while processing the groups.
     plot_summary : bool, default False
-        If True, plot all group fits together with mean/median summary curves.
+        If True, display all empirical group correlations together with mean,
+        median, and parameter-percentile model curves.
     lag_repr : {'center', 'edge', 'upper'}, default 'center'
-        Representative lag attached to each equal-width bin. This controls the
-        x-axis used in the returned wide lag tables and in the per-group fitting,
-        but does not change bin membership.
+        Representative lag assigned to the common equal-width bins.
+    balltree_leaf_size : int, default 40
+        BallTree leaf size passed to `correfit`.
+    max_neighbors : int or None, default None
+        Optional approximate nearest-forward-neighbour cap passed to
+        `correfit`. None retains all unique pairs within `max_distance`.
+    query_chunk_size : int, default 512
+        Number of source observations queried at once within each group. This
+        controls temporary neighbour-query memory and does not change pair
+        membership when `max_neighbors=None`.
 
     Returns
     -------
     summary : pandas.DataFrame
-        One row per group with fitted parameters and fit statistics.
+        One row per group with sample summaries, fit statistics, and fitted
+        model parameters.
     df_n_obs : pandas.DataFrame
-        Pair counts by representative lag value and group.
+        Wide table of pair counts, indexed by the common representative lag.
     df_rho : pandas.DataFrame
-        Empirical correlations by representative lag value and group.
+        Wide table of empirical correlations, indexed by the common
+        representative lag.
     results : dict
-        Raw fit results for each group.
+        Raw six-element `correfit` result tuple for each group.
 
     Notes
     -----
-    This is a grouped wrapper around `correfit`.
-
-    For `distance_type='angular'`, the supplied angular coordinates are assumed to be in degrees.
+    Centered and uncentered Pearson fits inherit the streamed sufficient-
+    statistic memory behaviour of `correfit`. Exact Spearman fits retain paired
+    values within each group because global within-bin ranking is required.
     """
+    required = [values_col, index_col]
+    missing = [column for column in required if column not in df.columns]
+    if missing:
+        raise ValueError(f"Missing required columns in df: {missing}")
+
+    nmax = int(np.ceil(float(max_distance) / float(bin_size)))
+    if nmax <= 0:
+        raise ValueError("max_distance / bin_size must be > 0.")
+
+    full_h = np.round(
+        _make_lag_axis(nmax, bin_size, lag_repr=lag_repr), 12
+    )
+    df_n_obs = pd.DataFrame({"h_lag": full_h})
+    df_rho = pd.DataFrame({"h_lag": full_h})
+
+    group_labels = df[index_col].astype(str).str.strip()
+    grouped = df.groupby(group_labels, sort=False, observed=False)
 
     results = {}
     summary_rows = []
-
-    # full list of representative lag values (global index for wide frames)
-    nmax = int(np.ceil(float(max_distance) / float(bin_size)))
-    full_h = _make_lag_axis(nmax, bin_size, lag_repr=lag_repr)
-
-    # guard against fp drift when matching later
-    full_h = np.round(full_h, 12)
-
-    # initialize wide frames with the global bin axis
-    df_n_obs  = pd.DataFrame({"h_lag": full_h})
-    df_rho  = pd.DataFrame({"h_lag": full_h})
     param_keys = None
 
-    df = df.copy()
-    df[index_col] = df[index_col].astype(str).str.strip()
-    gb = df.groupby(index_col, sort=False, observed=False)
+    iterator = tqdm(
+        grouped,
+        total=grouped.ngroups,
+        desc="Fitting groups",
+    )
 
-    for gid, gdf in tqdm(gb, total=gb.ngroups, desc="Fitting groups"):
+    dt = str(distance_type).lower().strip()
+    if dt == "geographical":
+        dt = "geographic"
 
-        # values
-        vals = gdf[values_col].to_numpy(dtype=float)
-        mu   = float(np.mean(vals))
-        sig  = float(np.std(vals, ddof = 1))
+    for group_id, group_df in iterator:
+        values_group = group_df[values_col].to_numpy(dtype=float)
+        mean_group = float(np.mean(values_group))
+        std_group = float(np.std(values_group, ddof=1))
 
-        # coordinates
-        if distance_type == 'geographic':
-            lat = gdf[coord_cols[0]].to_numpy(dtype=float)
-            lon = gdf[coord_cols[1]].to_numpy(dtype=float)
-            coords = np.column_stack([lat, lon])
+        if dt == "geographic":
+            if not isinstance(coord_cols, (list, tuple)) or len(coord_cols) != 2:
+                raise ValueError(
+                    "For geographic distance, coord_cols must contain "
+                    "[latitude_column, longitude_column]."
+                )
+            coords_group = group_df[
+                [coord_cols[0], coord_cols[1]]
+            ].to_numpy(dtype=float)
 
-        elif distance_type == 'cartesian':
-            x = gdf[coord_cols[0]].to_numpy(dtype=float)
-            y = gdf[coord_cols[1]].to_numpy(dtype=float)
-            coords = np.column_stack([x, y])
+        elif dt == "cartesian":
+            if not isinstance(coord_cols, (list, tuple)) or len(coord_cols) != 2:
+                raise ValueError(
+                    "For cartesian distance, coord_cols must contain "
+                    "[x_column, y_column]."
+                )
+            coords_group = group_df[
+                [coord_cols[0], coord_cols[1]]
+            ].to_numpy(dtype=float)
 
-        elif distance_type == 'euclidean':
-            coords = gdf[list(coord_cols)].to_numpy(dtype=float)
+        elif dt == "euclidean":
+            coord_names = (
+                [coord_cols] if isinstance(coord_cols, str)
+                else list(coord_cols)
+            )
+            if not coord_names:
+                raise ValueError(
+                    "For euclidean distance, coord_cols must contain at least one column."
+                )
+            coords_group = group_df[coord_names].to_numpy(dtype=float)
 
-        elif distance_type == 'angular':
+        elif dt == "angular":
             if isinstance(coord_cols, str):
-                coords = gdf[coord_cols].to_numpy(dtype=float)
+                angle_column = coord_cols
             elif isinstance(coord_cols, (list, tuple)) and len(coord_cols) == 1:
-                coords = gdf[coord_cols[0]].to_numpy(dtype=float)
+                angle_column = coord_cols[0]
             else:
-                raise ValueError("For angular distance_type, provide a single column in coord_cols.")
-        else:
-            raise ValueError("distance_type must be 'geographic', 'cartesian', 'euclidean', or 'angular'")
+                raise ValueError(
+                    "For angular distance, provide exactly one coordinate column."
+                )
+            coords_group = group_df[[angle_column]].to_numpy(dtype=float)
 
-        # call correfit main function
-        res = correfit(
-            values=vals,
-            coordinates=coords,
-            distance_type=distance_type,
+        else:
+            raise ValueError(
+                "distance_type must be 'geographic', 'cartesian', "
+                "'euclidean', or 'angular'."
+            )
+
+        result = correfit(
+            values=values_group,
+            coordinates=coords_group,
+            distance_type=dt,
             max_distance=max_distance,
             bin_size=bin_size,
             correlation_type=correlation_type,
@@ -1927,675 +2995,869 @@ def correfitmulti(df, values_col, index_col, coord_cols, distance_type,
             fix_alpha=fix_alpha,
             plot=plot_single,
             lag_repr=lag_repr,
+            balltree_leaf_size=balltree_leaf_size,
+            max_neighbors=max_neighbors,
+            query_chunk_size=query_chunk_size,
         )
 
-        h_lag, n_obs, rho, params, r2_wls, r2_ols = res
+        h_lag, n_obs, rho, params, r2_wls, r2_ols = result
+        results[group_id] = result
 
-        # store per-group result
-        results[gid] = res
-
-        # lock param column order from the first group
         if param_keys is None:
-            param_keys = [k for k, v in params.items() if np.isscalar(v)]
+            param_keys = [
+                key for key, value in params.items() if np.isscalar(value)
+            ]
 
-        # align this group's vectors to the global bin axis
-        # round to avoid tiny fp mismatches
-        h = np.round(h_lag.ravel(), 12)
-        s_n = pd.Series(n_obs.ravel(), index=h)
-        s_g = pd.Series(rho.ravel(), index=h)
+        h_group = np.round(h_lag.ravel(), 12)
+        df_n_obs[group_id] = pd.Series(
+            n_obs.ravel(), index=h_group
+        ).reindex(full_h).to_numpy()
+        df_rho[group_id] = pd.Series(
+            rho.ravel(), index=h_group
+        ).reindex(full_h).to_numpy()
 
-        df_n_obs[gid] = s_n.reindex(full_h).to_numpy()
-        df_rho[gid] = s_g.reindex(full_h).to_numpy()
+        summary_rows.append(
+            {
+                "values_index": group_id,
+                "n_samples": int(values_group.size),
+                "mean": mean_group,
+                "std": std_group,
+                "n_bins": int(h_lag.shape[0]),
+                "r2_wls": float(r2_wls),
+                "r2_ols": float(r2_ols),
+                **{
+                    key: float(params.get(key, np.nan))
+                    for key in (param_keys or [])
+                },
+            }
+        )
 
-        # summary row
-        summary_rows.append({
-            "values_index": gid,
-            "n_samples": int(len(vals)),
-            "mean": mu,
-            "std": sig,
-            "n_bins": int(h_lag.shape[0] if hasattr(h_lag, "shape") else len(h_lag)),
-            "r2_wls": float(r2_wls),
-            "r2_ols": float(r2_ols),
-            **{k: float(params.get(k, np.nan)) for k in param_keys},
-        })
+    summary = pd.DataFrame(
+        summary_rows,
+        columns=[
+            "values_index",
+            "n_samples",
+            "mean",
+            "std",
+            "n_bins",
+            "r2_wls",
+            "r2_ols",
+            *(param_keys or []),
+        ],
+    )
 
-    summary = pd.DataFrame(summary_rows, columns=(["values_index","n_samples", "mean", "std","n_bins","r2_wls","r2_ols"] + param_keys))
-
-    if plot_summary:
-
-        # long (tidy) data for plotting
-        g_long = df_rho.melt(id_vars='h_lag', var_name='group', value_name='rho')
-        n_long = df_n_obs.melt(id_vars='h_lag', var_name='group', value_name='n_obs')
-        M = g_long.merge(n_long, on=['h_lag','group'])
-
-        # drop NaNs so x, y, c lengths align
-        M = M[M['rho'].notna()]
+    if plot_summary and results:
+        rho_long = df_rho.melt(
+            id_vars="h_lag", var_name="group", value_name="rho"
+        )
+        count_long = df_n_obs.melt(
+            id_vars="h_lag", var_name="group", value_name="n_obs"
+        )
+        plot_data = rho_long.merge(
+            count_long, on=["h_lag", "group"]
+        )
+        plot_data = plot_data[np.isfinite(plot_data["rho"])]
 
         fig, ax = plt.subplots(figsize=(12, 7), dpi=200)
-        sc = ax.scatter(
-            M['h_lag'].to_numpy(),
-            M['rho'].to_numpy(),
-            c=M['n_obs'].to_numpy(),
+        scatter = ax.scatter(
+            plot_data["h_lag"].to_numpy(),
+            plot_data["rho"].to_numpy(),
+            c=plot_data["n_obs"].to_numpy(),
             s=12,
             cmap=plt.get_cmap("coolwarm"),
             norm=mpl.colors.LogNorm(vmin=1),
             alpha=0.8,
-            edgecolor='k',
+            edgecolor="k",
             linewidths=0.1,
-            zorder = 1
+            zorder=1,
         )
 
-        # correlation model fit plots
-        x_plot_max = float(np.max(full_h) + bin_size / 2.0)
+        x_plot_max = float(
+            np.max(full_h) + 0.5 * float(bin_size)
+        )
         xlag_fit = np.linspace(0.0, x_plot_max, 1000)
-        fn = CORRELATION_MODELS[model_type]
-
-        # unpack values for plotting
-        thetas = np.array(
-            [theta_from_params(params_g, model_type)
-             for _, (h_lag_g, n_obs_g, rho_g, params_g, r2_wls_g, r2_ols_g) in results.items()],
-            dtype=float
+        model_fn = CORRELATION_MODELS[model_type]
+        theta_values = np.array(
+            [
+                theta_from_params(result[3], model_type)
+                for result in results.values()
+            ],
+            dtype=float,
         )
 
-        # mean and percentile parameter vectors
-        theta_median = np.nanmedian(thetas, axis=0)
-        theta_mean = np.nanmean(thetas, axis=0)
-        theta_5 = np.nanpercentile(thetas, 5, axis=0)
-        theta_95 = np.nanpercentile(thetas, 95, axis=0)
+        theta_median = np.nanmedian(theta_values, axis=0)
+        theta_mean = np.nanmean(theta_values, axis=0)
+        theta_5 = np.nanpercentile(theta_values, 5, axis=0)
+        theta_95 = np.nanpercentile(theta_values, 95, axis=0)
 
-        # evaluate model with those θ on a smooth grid
-        y_median = fn(xlag_fit, *theta_median)
-        y_mean = fn(xlag_fit, *theta_mean)
-        y_5 = fn(xlag_fit, *theta_5)
-        y_95 = fn(xlag_fit, *theta_95)
+        y_median = model_fn(xlag_fit, *theta_median)
+        y_mean = model_fn(xlag_fit, *theta_mean)
+        y_5 = model_fn(xlag_fit, *theta_5)
+        y_95 = model_fn(xlag_fit, *theta_95)
 
-        # plot mean + band
         alpha_mean = float(np.nanmean(summary["alpha"]))
         alpha_median = float(np.nanmedian(summary["alpha"]))
+        has_nugget_band = alpha_mean < (1.0 - 1e-12)
+        band_mask = xlag_fit > 0.0 if has_nugget_band else slice(None)
 
-        has_nugget_band = np.isfinite(alpha_mean) and (alpha_mean < (1.0 - 1e-12))
-
-        if has_nugget_band:
-            pos = xlag_fit > 0
-            ax.fill_between(
-                xlag_fit[pos], y_5[pos], y_95[pos],
-                color='forestgreen', alpha=0.15, label='5–95% CI fit', zorder=0
-            )
-        else:
-            ax.fill_between(
-                xlag_fit, y_5, y_95,
-                color='forestgreen', alpha=0.15, label='5–95% CI fit', zorder=0
-            )
-
-        mean_params = {"alpha": alpha_mean}
-        median_params = {"alpha": alpha_median}
-
-        _plot_correlation_model_piecewise(
-            ax, xlag_fit, y_mean, mean_params,
-            color='k', lw=1.5, ls='-', label='mean fit', zorder=1000
-        )
-        _plot_correlation_model_piecewise(
-            ax, xlag_fit, y_median, median_params,
-            color='k', lw=1.5, ls='--', label='median fit', zorder=1000
+        ax.fill_between(
+            xlag_fit[band_mask],
+            y_5[band_mask],
+            y_95[band_mask],
+            color="forestgreen",
+            alpha=0.15,
+            label="5–95% CI fit",
+            zorder=0,
         )
 
-        for gid, (h_lag_g, n_obs_g, rho_g, params_g, r2_wls_g, r2_ols_g) in results.items():
-            theta_g = theta_from_params(params_g, model_type)
-            y_fit_g = fn(xlag_fit, *theta_g)
+        _plot_correlation_model_piecewise(
+            ax,
+            xlag_fit,
+            y_mean,
+            {"alpha": alpha_mean},
+            color="k",
+            lw=1.5,
+            ls="-",
+            label="mean fit",
+            zorder=1000,
+        )
+        _plot_correlation_model_piecewise(
+            ax,
+            xlag_fit,
+            y_median,
+            {"alpha": alpha_median},
+            color="k",
+            lw=1.5,
+            ls="--",
+            label="median fit",
+            zorder=1000,
+        )
+
+        for result in results.values():
+            params_group = result[3]
+            theta_group = theta_from_params(params_group, model_type)
+            y_group = model_fn(xlag_fit, *theta_group)
             _plot_correlation_model_piecewise(
-                ax, xlag_fit, y_fit_g, params_g,
-                color='k', lw=0.2, ls='-', zorder=2, alpha_plot=0.8,
-                show_zero_point=False
+                ax,
+                xlag_fit,
+                y_group,
+                params_group,
+                color="k",
+                lw=0.2,
+                ls="-",
+                zorder=2,
+                alpha_plot=0.8,
+                show_zero_point=False,
             )
 
-        cb = plt.colorbar(sc, ax=ax, pad =0.02, fraction=0.04, aspect=40)
-        cb.set_label('Observations per bin, n')
-        ax.legend(loc='lower left', frameon=False)
+        colorbar = plt.colorbar(
+            scatter, ax=ax, pad=0.02, fraction=0.04, aspect=40
+        )
+        colorbar.set_label("Observations per bin, n")
+        ax.legend(loc="lower left", frameon=False)
         ax.set_xlabel("lag distance")
-        ax.set_ylabel(r'Correlation Coefficient, $\rho$ (%s)' % correlation_type)
-        ax.set_xlim(0,x_plot_max)
-        ax.set_ylim(-1, 1)
-        ax.grid(True, linestyle='--', alpha=0.3)
+        ax.set_ylabel(
+            rf"Correlation coefficient, $\rho$ ({correlation_type})"
+        )
+        ax.set_xlim(0.0, x_plot_max)
+        ax.set_ylim(-1.0, 1.0)
+        ax.grid(True, linestyle="--", alpha=0.3)
         plt.show()
+        plt.close(fig)
 
     return summary, df_n_obs, df_rho, results
 
 # Main function: single cross-correlation fit
-def _build_crosscorrelation_pair_arrays(values1, values2, coordinates, distance_type):
+def _build_crosscorrelation_pair_arrays(
+    values1,
+    values2,
+    coordinates,
+    distance_type,
+    max_distance,
+    bin_size,
+    balltree_leaf_size=40,
+    max_neighbors=None,
+    query_chunk_size=512,
+):
     """
-    Build directional cross-correlation pair arrays:
-        d = pair distances
-        x = values1 at site i
-        y = values2 at site j
+    Materialize retained unique cross-correlation pair arrays.
 
-    Uses all off-diagonal directional pairs (i,j), i != j.
-    """
-    values1 = np.asarray(values1, float)
-    values2 = np.asarray(values2, float)
-    coords = np.asarray(coordinates, float)
-
-    if values1.shape != values2.shape:
-        raise ValueError("values1 and values2 must have the same shape")
-
-    n = len(values1)
-    if n < 2:
-        raise ValueError("Need at least 2 points to compute a cross-correlogram.")
-
-    dt = str(distance_type).lower()
-
-    if dt == "geographic":
-        lat = coords[:, 0]
-        lon = coords[:, 1]
-        distance = np.asarray(
-            haversine_oq(lon, lat, lon, lat, radians=False, earth_rad=6371.227),
-            dtype=float
-        )
-
-    elif dt == "cartesian":
-        if coords.shape[1] != 2:
-            raise ValueError("cartesian requires coordinates shape (n,2): (x, y)")
-        dx = coords[:, None, 0] - coords[None, :, 0]
-        dy = coords[:, None, 1] - coords[None, :, 1]
-        distance = np.hypot(dx, dy)
-
-    elif dt == "euclidean":
-        diff = coords[:, None, :] - coords[None, :, :]
-        distance = np.linalg.norm(diff, axis=-1)
-
-    elif dt == "angular":
-        theta_deg = np.asarray(coords, float)
-        if theta_deg.ndim == 2:
-            if theta_deg.shape[1] != 1:
-                raise ValueError("angular distance requires a single angular coordinate per row.")
-        theta = np.radians(theta_deg.ravel())
-        cos_diff = np.cos(theta[:, None] - theta[None, :])
-        ang_rad = np.arccos(np.clip(cos_diff, -1.0, 1.0))
-        distance = np.degrees(ang_rad)
-
-    else:
-        raise ValueError(
-            "Invalid distance_type: choose 'geographic', 'cartesian', 'angular', or 'euclidean'"
-        )
-
-    i_idx, j_idx = np.triu_indices(n, k=1)
-
-    d = distance[i_idx, j_idx]
-    x = values1[i_idx]
-    y = values2[j_idx]
-
-    return d, x, y
-
-def crosscorrefit(values1, values2, coordinates, distance_type, max_distance,
-                  bin_size, correlation_type, model_type, weight_fn=None,
-                  weight_params=None, max_lagfit_factor=2.0,
-                  fix_alpha=True, plot=False, pair_geometry=None, lag_repr="center"):
-    """
-    Estimate an empirical cross-correlogram and fit the same kernel form used in `correfit`.
+    For each retained unique spatial pair ``i < j``, the returned samples are
+    ``x = values1[i]`` and ``y = values2[j]``. This preserves the historical
+    orientation used by `crosscorrefit` while replacing the full ``n x n``
+    distance matrix with a chunked BallTree radius search.
 
     Parameters
     ----------
-    values1, values2 : array-like of float
-        Two variables observed at the same locations.
-    coordinates : array-like
-        Coordinates of the sample locations.
-    distance_type : {'geographic', 'euclidean', 'cartesian', 'angular'}
-        Distance metric used to form lag bins.
+    values1, values2 : array_like, shape (n,)
+        Two variables observed at the same coordinates.
+    coordinates : array_like
+        Coordinates interpreted according to `distance_type`.
+    distance_type : {'geographic', 'geographical', 'cartesian',
+                     'euclidean', 'angular'}
+        Lag metric.
     max_distance : float
-        Maximum lag distance included in the fit.
+        Maximum retained lag.
     bin_size : float
-        Width of each lag bin.
-    correlation_type : {'pearsonr', 'uncentered pearsonr', 'spearman'}
-        Correlation estimator used within each lag bin.
-    model_type : str
-        Name of the correlation kernel to fit.
-    weight_fn : str or None, optional
-        Weighting scheme used in the fit.
-    weight_params : dict or list, optional
-        Parameters used by the weighting scheme.
-    max_lagfit_factor : float, default 2.0
-        Upper cap for range-like model parameters.
-    fix_alpha : bool, default True
-        If True, fit without a nugget jump. If False, estimate `alpha`.
-    plot : bool, default False
-        If True, plot the empirical cross-correlogram and fitted model.
-    pair_geometry : dict or None, optional
-        Precomputed pair geometry returned by
-        `_prepare_crosscorrelation_geometry`. If provided, the function reuses
-        the same pair indices and lag-bin assignments instead of recomputing
-        them from `coordinates`. This is mainly useful inside
-        `multicrosscorrefit()` when many variable pairs share the same sites
-        and distance settings.
-    lag_repr : {'center', 'edge', 'upper'}, default 'center'
-        Representative lag attached to each equal-width bin:
-        - 'center': midpoint of [k*bin_size, (k+1)*bin_size)
-        - 'edge'/'upper': upper edge of [k*bin_size, (k+1)*bin_size)
+        Equal lag-bin width. Candidate search uses
+        ``max_distance + 0.5 * bin_size`` and final membership uses
+        `max_distance`.
+    balltree_leaf_size : int, default 40
+        BallTree leaf size.
+    max_neighbors : int or None, default None
+        Optional approximate nearest-forward-neighbour cap.
+    query_chunk_size : int, default 512
+        Number of source observations queried at once.
 
-        This affects the x-values used for plotting, weighting, and fitting, but
-        does not change which pairs fall into each bin.
     Returns
     -------
-    h_lag : ndarray
-        Representative lag values of the retained bins, according to `lag_repr`.
-    n_obs : ndarray
-        Number of directional pairs in each retained bin.
-    rho : ndarray
-        Empirical cross-correlation in each retained bin.
+    d, x, y : ndarray
+        Retained pair distances, `values1` source samples, and `values2` target
+        samples.
+    """
+    values1 = np.asarray(values1, dtype=float).ravel()
+    values2 = np.asarray(values2, dtype=float).ravel()
+    coords = np.asarray(coordinates, dtype=float)
+
+    if values1.shape != values2.shape:
+        raise ValueError("values1 and values2 must have the same shape.")
+    if values1.shape[0] != coords.shape[0]:
+        raise ValueError(
+            "values and coordinates must contain the same number of rows."
+        )
+
+    distance_parts = []
+    x_parts = []
+    y_parts = []
+
+    for i_idx, j_idx, distances in _iter_unique_balltree_pairs(
+        coords,
+        distance_type,
+        max_distance,
+        bin_size,
+        balltree_leaf_size=balltree_leaf_size,
+        max_neighbors=max_neighbors,
+        query_chunk_size=query_chunk_size,
+    ):
+        distance_parts.append(distances)
+        x_parts.append(values1[i_idx])
+        y_parts.append(values2[j_idx])
+
+    if not distance_parts:
+        raise ValueError(
+            "No unique neighbour pairs were found within max_distance."
+        )
+
+    return (
+        np.concatenate(distance_parts),
+        np.concatenate(x_parts),
+        np.concatenate(y_parts),
+    )
+
+def crosscorrefit(
+    values1,
+    values2,
+    coordinates,
+    distance_type,
+    max_distance,
+    bin_size,
+    correlation_type,
+    model_type,
+    weight_fn=None,
+    weight_params=None,
+    max_lagfit_factor=2.0,
+    fix_alpha=True,
+    plot=False,
+    pair_geometry=None,
+    lag_repr="center",
+    balltree_leaf_size=40,
+    max_neighbors=None,
+    query_chunk_size=512,
+):
+    """
+    Estimate and fit one empirical spatial cross-correlogram.
+
+    For every retained unique spatial pair ``i < j``, the empirical samples are
+
+        x_q = values1[i],
+        y_q = values2[j].
+
+    This is the same unique-pair orientation used by the auto-correlogram and by
+    the finalized variogram implementation. When `pair_geometry` is None, pairs
+    are generated with the chunked BallTree algorithm and aggregated directly
+    into lag bins. A supplied geometry dictionary remains supported for
+    compatibility and repeated moderate-size fits.
+
+    Parameters
+    ----------
+    values1, values2 : array_like, shape (n,)
+        Two variables observed at the same locations.
+    coordinates : array_like
+        Coordinates interpreted according to `distance_type`.
+    distance_type : {'geographic', 'geographical', 'euclidean',
+                     'cartesian', 'angular'}
+        Lag metric.
+    max_distance : float
+        Maximum lag retained in the empirical cross-correlogram.
+    bin_size : float
+        Equal lag-bin width.
+    correlation_type : {'pearsonr', 'uncentered pearsonr', 'spearman'}
+        Correlation estimator applied within each lag bin.
+    model_type : str
+        Correlation kernel fitted to the empirical ordinates.
+    weight_fn : str or None, default None
+        Bin-level weighting scheme.
+    weight_params : dict, sequence, or None, default None
+        Parameters passed to `compute_distance_weights`.
+    max_lagfit_factor : float, default 2.0
+        Upper range-bound multiplier.
+    fix_alpha : bool, default True
+        If True, fix ``alpha=1``. If False, estimate the positive-lag scale.
+    plot : bool, default False
+        If True, plot the empirical cross-correlogram and fitted model.
+    pair_geometry : dict or None, default None
+        Optional geometry returned by `_prepare_crosscorrelation_geometry`.
+        Supplying it avoids rebuilding pairs but stores the complete retained
+        pair geometry in memory. `multicrosscorrefit` does not use this path.
+    lag_repr : {'center', 'edge', 'upper'}, default 'center'
+        Representative lag attached to each equal-width bin.
+    balltree_leaf_size : int, default 40
+        BallTree leaf size used when `pair_geometry` is None.
+    max_neighbors : int or None, default None
+        Optional approximate nearest-forward-neighbour cap. None retains every
+        unique pair within `max_distance`.
+    query_chunk_size : int, default 512
+        Number of source observations queried at once. This changes temporary
+        query memory only when `max_neighbors=None`.
+
+    Returns
+    -------
+    h_lag : ndarray, shape (k, 1)
+        Representative lags of bins with defined cross-correlations.
+    n_obs : ndarray, shape (k, 1)
+        Pairwise-finite pair counts.
+    rho : ndarray, shape (k, 1)
+        Empirical cross-correlations.
     params : dict
-        Fitted model parameters in the same format returned by `correfit`.
+        Fitted correlation-model parameters.
     r2_wls : float
-        Weighted R² from the fitted model.
+        Weighted coefficient of determination.
     r2_ols : float
-        Ordinary R² from the fitted model.
+        Ordinary coefficient of determination.
 
     Notes
     -----
-    This fits the spatial shape of the cross-correlogram only. It does not
-    introduce a separate same-site cross-correlation amplitude.
+    This preserves the existing model parameterization: the same correlation
+    kernel family used by `correfit` is fitted independently to the cross
+    component, without introducing a separate colocated cross-correlation
+    amplitude. Consequently, the fitted curve is constrained to ``rho12(0)=1``
+    and should be interpreted as a spatial-shape fit rather than a general
+    cross-correlation model.
 
-    For `distance_type='angular'`, the supplied angular coordinates are assumed to be in degrees.
+    Independently fitted auto- and cross-components are not guaranteed to form
+    a jointly positive-semidefinite multivariate correlation model.
     """
-
-    values1 = np.asarray(values1, float)
-    values2 = np.asarray(values2, float)
-    coords = np.asarray(coordinates, float)
+    values1 = np.asarray(values1, dtype=float).ravel()
+    values2 = np.asarray(values2, dtype=float).ravel()
+    coords = np.asarray(coordinates, dtype=float)
+    correlation_type = str(correlation_type).lower().strip()
 
     if values1.shape != values2.shape:
-        raise ValueError("values1 and values2 must have the same shape")
-
+        raise ValueError("values1 and values2 must have the same shape.")
+    if values1.shape[0] != coords.shape[0]:
+        raise ValueError(
+            "values and coordinates must contain the same number of rows."
+        )
     if model_type not in CORRELATION_MODELS:
         raise ValueError(f"Invalid model_type: {model_type}")
 
-    # estimator
-    if correlation_type == "uncentered pearsonr":
-        correlation_fn = pearsonr_uncen
-    elif correlation_type == "pearsonr":
-        correlation_fn = pearsonr_cen
-    elif correlation_type == "spearman":
-        correlation_fn = spearmanr_bin
-    else:
-        raise ValueError("Invalid estimator: choose from 'uncentered pearsonr', 'pearsonr', or 'spearman'")
-
-    model_fn = CORRELATION_MODELS[model_type]
-
-    # empirical cross-correlogram
     if pair_geometry is None:
-        d, x, y = _build_crosscorrelation_pair_arrays(values1, values2, coords, distance_type)
-        h_full, n_full, rho_full, h_lag, n_obs, rho = _binned_correlogram_from_pairs(
-            d, x, y, bin_size, max_distance, correlation_fn, lag_repr=lag_repr
+        values_matrix = np.column_stack([values1, values2])
+        h_full, n_matrix, rho_matrix = _stream_correlation_matrix(
+            values_matrix,
+            coords,
+            distance_type,
+            max_distance,
+            bin_size,
+            correlation_type,
+            lag_repr=lag_repr,
+            balltree_leaf_size=balltree_leaf_size,
+            max_neighbors=max_neighbors,
+            query_chunk_size=query_chunk_size,
         )
+        n_full = n_matrix[:, 0, 1]
+        rho_full = rho_matrix[:, 0, 1]
+
     else:
         expected_h = _make_lag_axis(
             int(np.ceil(float(max_distance) / float(bin_size))),
             bin_size,
             lag_repr=lag_repr,
         )
-        h_pair = np.asarray(pair_geometry["h_full"], float).ravel()
-
-        if h_pair.shape != expected_h.shape or not np.allclose(h_pair, expected_h):
+        geometry_h = np.asarray(
+            pair_geometry["h_full"], dtype=float
+        ).ravel()
+        if (
+            geometry_h.shape != expected_h.shape
+            or not np.allclose(geometry_h, expected_h)
+        ):
             raise ValueError(
-                "pair_geometry is inconsistent with the requested lag_repr/bin grid. "
-                "Rebuild pair_geometry with the same max_distance, bin_size, and "
-                "lag_repr passed to crosscorrefit()."
+                "pair_geometry is inconsistent with max_distance, bin_size, "
+                "or lag_repr. Rebuild it using the requested bin grid."
             )
 
-        h_full, n_full, rho_full, h_lag, n_obs, rho = _binned_correlogram_from_precomputed_pairs(
-            values1, values2, pair_geometry, correlation_fn
-        )
-
-    if h_lag.size == 0:
-        raise ValueError(
-            "No valid lag bins with a defined empirical correlation were found. "
-            "Check the data, bin_size, max_distance, and minimum usable pairs per bin."
-        )
-
-    h = h_lag.ravel()
-    g = rho.ravel()
-    m = n_obs.ravel()
-
-    if weight_fn is None or str(weight_fn).lower() == "ols":
-        weights = np.ones_like(h, dtype=float)
-    else:
-        if weight_params is None:
-            weight_params_fit = [0.25 * float(h.max()) if h.size else 1.0, 1.0]
-        elif isinstance(weight_params, dict):
-            bpar = weight_params.get("b", 0.25 * float(h.max()) if h.size else 1.0)
-            apar = weight_params.get("alpha", 1.0)
-            weight_params_fit = [bpar, apar]
+        if correlation_type == "uncentered pearsonr":
+            correlation_fn = pearsonr_uncen
+        elif correlation_type == "pearsonr":
+            correlation_fn = pearsonr_cen
+        elif correlation_type == "spearman":
+            correlation_fn = spearmanr_bin
         else:
-            weight_params_fit = weight_params
+            raise ValueError(
+                "correlation_type must be 'pearsonr', "
+                "'uncentered pearsonr', or 'spearman'."
+            )
 
-        weights = compute_distance_weights(
-            h, m, weight_type=weight_fn, weight_params=weight_params_fit
+        (
+            h_full_matrix,
+            n_full_matrix,
+            rho_full_matrix,
+            _,
+            _,
+            _,
+        ) = _binned_correlogram_from_precomputed_pairs(
+            values1,
+            values2,
+            pair_geometry,
+            correlation_fn,
         )
+        h_full = h_full_matrix.ravel()
+        n_full = n_full_matrix.ravel()
+        rho_full = rho_full_matrix.ravel()
 
-    x0, bounds = make_init_and_bounds(
-        model_type, h, g, xmax_factor=max_lagfit_factor, fix_alpha=fix_alpha
+    return _fit_correlation_from_binned_data(
+        h_full,
+        n_full,
+        rho_full,
+        model_type=model_type,
+        weight_fn=weight_fn,
+        weight_params=weight_params,
+        max_lagfit_factor=max_lagfit_factor,
+        fix_alpha=fix_alpha,
+        plot=plot,
+        bin_size=bin_size,
+        max_distance=max_distance,
+        correlation_type=correlation_type,
+        experimental_label="Cross experimental",
+        y_label=(
+            rf"Cross-correlation, $\rho_{{12}}$ ({correlation_type})"
+        ),
     )
-
-    res = minimize(
-        fun=lambda th: objective_func(th, h, g, weights, model_fn),
-        x0=x0,
-        bounds=bounds,
-    )
-    if not res.success:
-        raise RuntimeError(f"Cross-correlation-model optimization failed: {res.message}")
-    theta_hat = np.asarray(res.x, float)
-
-    if fix_alpha:
-        theta_hat[-1] = 1.0
-
-    g_fit_bins = model_fn(h, *theta_hat)
-    r2_wls = r2_score_weighted(g, g_fit_bins, w=weights)
-    r2_ols = r2_score_weighted(g, g_fit_bins, w=None)
-
-    params = pack_params(model_type, theta_hat)
-
-    xlag_fit = np.linspace(0.0, float(np.max(h_lag[:, 0]) + bin_size / 2.0), 1000)
-    rho_pred = model_fn(xlag_fit, *theta_hat)
-
-    if plot:
-        fig = plt.figure(figsize=(12, 7), dpi=200)
-        gs_plot = gridspec.GridSpec(2, 1, height_ratios=[1, 3])
-
-        ax0 = plt.subplot(gs_plot[0])
-        ax0.bar(
-            h_lag[:, 0], n_obs[:, 0],
-            edgecolor="black", align="center", width=bin_size / 2.0
-        )
-        ax0.grid(which="minor")
-        yt = ax0.get_yticks()
-        if yt.size > 1:
-            ax0.set_yticks(yt[1:])
-
-        ax1 = plt.subplot(gs_plot[1], sharex=ax0)
-
-        ax1.plot(
-            h_lag[:, 0], rho[:, 0],
-            "o", markeredgecolor="black", color="tab:blue",
-            label="Cross experimental", zorder=5
-        )
-
-        _plot_correlation_model_piecewise(
-            ax1,
-            xlag_fit,
-            rho_pred,
-            params=params,
-            color="k",
-            lw=2.0,
-            ls="-",
-            label=r"Model, $R^2$ (WLS|OLS) = %.2f|%.2f" % (r2_wls, r2_ols),
-            zorder=4,
-            show_zero_point=True
-        )
-
-        ax1.axhline(0.0, color="k", lw=1.0, ls="--", alpha=0.7)
-        plt.setp(ax0.get_xticklabels(), visible=False)
-
-        ax0.set_ylabel("Number of Lags, N", labelpad=22)
-        ax0.set_ylim(0, max(n_obs[:, 0]) if n_obs.size else 1)
-
-        ax1.legend(loc="lower left")
-        ax1.set_xticks(h_lag[:, 0])
-
-        num_ticks = len(h_lag[:, 0])
-
-        if num_ticks <= 30:
-            step = 1
-        elif num_ticks <= 50:
-            step = 2
-        elif num_ticks <= 70:
-            step = 3
-        elif num_ticks <= 90:
-            step = 4
-        else:
-            step = max(1, num_ticks // 20)
-
-        for i, label in enumerate(ax1.get_xticklabels()):
-            if i % step != 0:
-                label.set_visible(False)
-
-        ax0.xaxis.grid(True, which="major", linestyle="--")
-        ax1.xaxis.grid(True, which="major", linestyle="--")
-        ax1.set_yticks([-1.00, -0.75, -0.50, -0.25, 0.00, 0.25, 0.50, 0.75, 1.00])
-
-        ax1.set_xlim(0, float(np.max(h_lag[:, 0]) + bin_size / 2.0))
-        ax1.set_ylim(-1, 1)
-        ax1.set_ylabel(r"Cross-correlation, $\rho_{12}$ (%s)" % correlation_type)
-        ax1.set_xlabel("lag distance")
-        plt.subplots_adjust(hspace=0.0)
-        plt.show()
-
-    return h_lag, n_obs, rho, params, r2_wls, r2_ols
 
 # main function: multicross-fit
-def multicrosscorrefit(df, values_cols, coord_cols, distance_type, max_distance,
-                       bin_size, correlation_type, model_type, weight_fn=None,
-                       weight_params=None, max_lagfit_factor=2.0,
-                       fix_alpha=True, plot_single=False, plot_matrix=False,
-                       lag_repr="center"):
+def multicrosscorrefit(
+    df,
+    values_cols,
+    coord_cols,
+    distance_type,
+    max_distance,
+    bin_size,
+    correlation_type,
+    model_type,
+    weight_fn=None,
+    weight_params=None,
+    max_lagfit_factor=2.0,
+    fix_alpha=True,
+    plot_single=False,
+    plot_matrix=False,
+    lag_repr="center",
+    balltree_leaf_size=40,
+    max_neighbors=None,
+    query_chunk_size=512,
+):
     """
-    Fit cross-correlograms for all variable pairs in a dataframe.
+    Fit a full auto/cross-correlogram matrix using one neighbour traversal.
+
+    The function constructs the BallTree once and visits each retained unique
+    spatial pair once. For a pair ``q = (i, j)`` with ``i < j``, it forms the
+    source and target vectors
+
+        X_q = Z[i, :],
+        Y_q = Z[j, :].
+
+    Every auto/cross component ``(a, b)`` is then estimated from
+    ``X_q[a]`` and ``Y_q[b]`` using only pairs for which both values are finite.
+    Component models are fitted independently after the empirical lag-bin
+    matrices have been accumulated.
+
+    For centered Pearson correlation, each bin/component stores the exact
+    sufficient statistics
+
+        N, sum(X), sum(Y), sum(X^2), sum(Y^2), sum(XY),
+
+    and evaluates the usual centered Pearson coefficient. Uncentered Pearson
+    uses ``sum(XY) / sqrt(sum(X^2)sum(Y^2))``. Persistent aggregation memory for
+    these estimators scales as ``O(B p^2)`` for ``B`` bins and ``p`` variables,
+    rather than with the number of spatial pairs.
+
+    Exact Spearman correlation cannot be recovered from fixed-size sufficient
+    statistics because ranks depend on all paired samples in a bin. For
+    ``correlation_type='spearman'``, the BallTree query is still chunked, but
+    source and target value matrices are retained by bin and ranked afterwards.
+    This remains exact but uses ``O(P p)`` memory for ``P`` retained pairs.
 
     Parameters
     ----------
     df : pandas.DataFrame
-        Input dataframe containing the variables and coordinates.
-    values_cols : list of str
-        Columns to be paired and fitted.
-    coord_cols : list, tuple, or str
-        Coordinate columns used to compute lag distances.
-    distance_type : {'geographic', 'euclidean', 'cartesian', 'angular'}
-        Distance metric used to form lag bins.
+        Input table containing all value and coordinate columns.
+    values_cols : sequence of str
+        Variables included in the auto/cross-correlation matrix.
+    coord_cols : sequence of str or str
+        Coordinate columns interpreted according to `distance_type`.
+
+        - ``geographic`` or ``geographical``: latitude and longitude in degrees.
+        - ``cartesian``: x and y coordinates.
+        - ``euclidean``: one or more coordinates in a common linear system.
+        - ``angular``: one angle column in degrees.
+    distance_type : {'geographic', 'geographical', 'cartesian',
+                     'euclidean', 'angular'}
+        Lag metric used to identify unique spatial pairs.
     max_distance : float
-        Maximum lag distance included in each fit.
+        Maximum lag retained in every empirical component.
     bin_size : float
-        Width of each lag bin.
+        Equal lag-bin width. Candidate neighbour search uses
+        ``max_distance + 0.5 * bin_size`` and final pair membership uses
+        `max_distance`.
     correlation_type : {'pearsonr', 'uncentered pearsonr', 'spearman'}
-        Correlation estimator used within each lag bin.
+        Bin-level correlation estimator.
     model_type : str
-        Name of the correlation kernel to fit.
-    weight_fn : str or None, optional
-        Weighting scheme used in the fit.
-    weight_params : dict or list, optional
-        Parameters used by the weighting scheme.
+        Correlation kernel fitted independently to every unique matrix component.
+    weight_fn : str or None, default None
+        Bin weighting rule used in every component fit.
+    weight_params : dict, sequence, or None, default None
+        Parameters passed to `compute_distance_weights`.
     max_lagfit_factor : float, default 2.0
-        Upper cap for range-like model parameters.
+        Upper range-bound multiplier used by each component fit.
     fix_alpha : bool, default True
-        If True, fit without a nugget jump. If False, estimate `alpha`.
+        If True, constrain ``alpha=1`` in every component. If False, estimate
+        the positive-lag scale independently for each component.
     plot_single : bool, default False
-        If True, plot each pairwise fit during the loop.
+        If True, plot every independently fitted component.
     plot_matrix : bool, default False
-        If True, plot the lower-triangular matrix of pairwise fits.
+        If True, plot the fitted lower-triangular matrix after all fits complete.
     lag_repr : {'center', 'edge', 'upper'}, default 'center'
-        Representative lag attached to each equal-width bin for both the auto-
-        and cross-correlation fits. This affects plotting, weighting, and fitting
-        x-values, but does not change bin membership.
+        Representative lag assigned to each equal-width bin.
+    balltree_leaf_size : int, default 40
+        BallTree leaf size.
+    max_neighbors : int or None, default None
+        Optional nearest-forward-neighbour cap per source observation. None
+        retains every unique pair within `max_distance`. A positive value
+        deliberately produces an approximate, potentially row-order-dependent
+        empirical matrix.
+    query_chunk_size : int, default 512
+        Number of source observations submitted to each radius query. For
+        Pearson estimators this is the principal peak-memory control; lowering
+        it does not change the retained pair set when `max_neighbors=None`.
 
     Returns
     -------
     summary : pandas.DataFrame
-        Pairwise fit summary table.
+        One row per unique variable component. Rows contain all diagonal
+        auto-correlograms in `values_cols` order, followed by the unique
+        ``i < j`` cross-correlograms in lexicographic index order.
     results : dict
-        Raw fit results for each variable pair.
+        Raw six-element fit tuples keyed by ``(var_i, var_j)``. Symmetric keys
+        refer to the same fitted result tuple, preserving historical behaviour.
     param_mats : dict[str, pandas.DataFrame]
-        Parameter matrices for each fitted parameter.
+        Square parameter matrices indexed by `values_cols`.
     r2_mats : dict[str, pandas.DataFrame]
-        Matrices of weighted and ordinary R² values.
+        Weighted and ordinary coefficient-of-determination matrices.
 
     Notes
     -----
-    This is the pairwise wrapper around `crosscorrefit`.
+    The empirical ordered component ``(a, b)`` uses variable ``a`` at the
+    smaller row index and variable ``b`` at the larger row index. Only unique
+    ``i <= j`` variable components are fitted, and the fitted result is mirrored
+    into both matrix orientations. Therefore, cross-component estimates depend
+    on the ordering of both dataframe rows and `values_cols`; the implementation
+    does not average the two endpoint orientations.
 
-    For `distance_type='angular'`, the supplied angular coordinates are assumed to be in degrees.
+    Independent component fitting does not impose a joint positive-semidefinite
+    multivariate correlation model; this function preserves the established
+    pairwise fitting design and changes only pair construction and aggregation.
     """
-
-    df = df.copy()
     values_cols = list(values_cols)
+    if not values_cols:
+        raise ValueError("values_cols must contain at least one column name.")
 
-    missing_vals = [c for c in values_cols if c not in df.columns]
-    if missing_vals:
-        raise ValueError(f"Missing value columns in df: {missing_vals}")
-
+    missing_values = [
+        column for column in values_cols if column not in df.columns
+    ]
+    if missing_values:
+        raise ValueError(f"Missing value columns in df: {missing_values}")
     if model_type not in CORRELATION_MODELS:
         raise ValueError(f"Invalid model_type: {model_type}")
 
-    if distance_type == 'geographic':
-        lat = df[coord_cols[0]].to_numpy(dtype=float)
-        lon = df[coord_cols[1]].to_numpy(dtype=float)
-        coords = np.column_stack([lat, lon])
+    dt = str(distance_type).lower().strip()
+    if dt == "geographical":
+        dt = "geographic"
 
-    elif distance_type == 'cartesian':
-        x = df[coord_cols[0]].to_numpy(dtype=float)
-        y = df[coord_cols[1]].to_numpy(dtype=float)
-        coords = np.column_stack([x, y])
+    if dt == "geographic":
+        if not isinstance(coord_cols, (list, tuple)) or len(coord_cols) != 2:
+            raise ValueError(
+                "For geographic distance, coord_cols must contain "
+                "[latitude_column, longitude_column]."
+            )
+        coords = df[[coord_cols[0], coord_cols[1]]].to_numpy(dtype=float)
 
-    elif distance_type == 'euclidean':
-        coords = df[list(coord_cols)].to_numpy(dtype=float)
+    elif dt == "cartesian":
+        if not isinstance(coord_cols, (list, tuple)) or len(coord_cols) != 2:
+            raise ValueError(
+                "For cartesian distance, coord_cols must contain "
+                "[x_column, y_column]."
+            )
+        coords = df[[coord_cols[0], coord_cols[1]]].to_numpy(dtype=float)
 
-    elif distance_type == 'angular':
-        if isinstance(coord_cols, (list, tuple)) and len(coord_cols) == 1:
-            coords = df[coord_cols[0]].to_numpy(dtype=float)
-        elif isinstance(coord_cols, str):
-            coords = df[coord_cols].to_numpy(dtype=float)
+    elif dt == "euclidean":
+        coord_names = (
+            [coord_cols] if isinstance(coord_cols, str)
+            else list(coord_cols)
+        )
+        if not coord_names:
+            raise ValueError(
+                "For euclidean distance, coord_cols must contain at least one column."
+            )
+        coords = df[coord_names].to_numpy(dtype=float)
+
+    elif dt == "angular":
+        if isinstance(coord_cols, str):
+            angle_column = coord_cols
+        elif isinstance(coord_cols, (list, tuple)) and len(coord_cols) == 1:
+            angle_column = coord_cols[0]
         else:
-            raise ValueError("For angular distance_type, provide a single column in coord_cols.")
-    else:
-        raise ValueError("distance_type must be 'geographic', 'cartesian', 'euclidean', or 'angular'")
+            raise ValueError(
+                "For angular distance, provide exactly one column in coord_cols."
+            )
+        coords = df[[angle_column]].to_numpy(dtype=float)
 
-    pair_geometry = _prepare_crosscorrelation_geometry(
-        coords, distance_type, bin_size, max_distance, lag_repr=lag_repr
+    else:
+        raise ValueError(
+            "distance_type must be 'geographic', 'cartesian', "
+            "'euclidean', or 'angular'."
+        )
+
+    values = df[values_cols].to_numpy(dtype=float)
+    h_full, count_matrices, rho_matrices = _stream_correlation_matrix(
+        values,
+        coords,
+        dt,
+        max_distance,
+        bin_size,
+        correlation_type,
+        lag_repr=lag_repr,
+        balltree_leaf_size=balltree_leaf_size,
+        max_neighbors=max_neighbors,
+        query_chunk_size=query_chunk_size,
     )
 
     results = {}
     summary_rows = []
     param_keys = None
-
-    p = len(values_cols)
+    n_variables = len(values_cols)
     n_samples = int(len(df))
 
-    for i, vi in enumerate(values_cols):
-        vals_i = df[vi].to_numpy(dtype=float)
+    for i, var_i in enumerate(values_cols):
+        for j in range(i, n_variables):
+            var_j = values_cols[j]
+            is_cross = i != j
 
-        for j in range(i, p):
-            vj = values_cols[j]
-            vals_j = df[vj].to_numpy(dtype=float)
-
-            res = crosscorrefit(
-                values1=vals_i,
-                values2=vals_j,
-                coordinates=coords,
-                distance_type=distance_type,
-                max_distance=max_distance,
-                bin_size=bin_size,
-                correlation_type=correlation_type,
+            result = _fit_correlation_from_binned_data(
+                h_full,
+                count_matrices[:, i, j],
+                rho_matrices[:, i, j],
                 model_type=model_type,
                 weight_fn=weight_fn,
                 weight_params=weight_params,
                 max_lagfit_factor=max_lagfit_factor,
                 fix_alpha=fix_alpha,
                 plot=plot_single,
-                pair_geometry=pair_geometry,
-                lag_repr=lag_repr,
+                bin_size=bin_size,
+                max_distance=max_distance,
+                correlation_type=correlation_type,
+                experimental_label=(
+                    "Cross experimental" if is_cross else "Experimental"
+                ),
+                y_label=(
+                    rf"Cross-correlation, $\rho_{{12}}$ ({correlation_type})"
+                    if is_cross
+                    else rf"Correlation coefficient, $\rho$ ({correlation_type})"
+                ),
             )
 
-            h_lag, n_obs, rho, params, r2_wls, r2_ols = res
+            results[(var_i, var_j)] = result
+            results[(var_j, var_i)] = result
 
-            results[(vi, vj)] = res
-            results[(vj, vi)] = res
-
+            h_lag, n_obs, rho, params, r2_wls, r2_ols = result
             if param_keys is None:
-                param_keys = [k for k, v in params.items() if np.isscalar(v)]
+                param_keys = [
+                    key for key, value in params.items() if np.isscalar(value)
+                ]
 
-            summary_rows.append({
-                "var_i": vi,
-                "var_j": vj,
-                "type": "auto" if i == j else "cross",
-                "n_samples": n_samples,
-                "n_bins": int(h_lag.shape[0]),
-                "r2_wls": float(r2_wls),
-                "r2_ols": float(r2_ols),
-                **{k: float(params.get(k, np.nan)) for k in param_keys},
-            })
+            summary_rows.append(
+                {
+                    "var_i": var_i,
+                    "var_j": var_j,
+                    "type": "cross" if is_cross else "auto",
+                    "n_samples": n_samples,
+                    "n_bins": int(h_lag.shape[0]),
+                    "r2_wls": float(r2_wls),
+                    "r2_ols": float(r2_ols),
+                    **{
+                        key: float(params.get(key, np.nan))
+                        for key in (param_keys or [])
+                    },
+                }
+            )
 
     summary = pd.DataFrame(
         summary_rows,
-        columns=["var_i", "var_j", "type", "n_samples", "n_bins", "r2_wls", "r2_ols"] + (param_keys or [])
+        columns=[
+            "var_i",
+            "var_j",
+            "type",
+            "n_samples",
+            "n_bins",
+            "r2_wls",
+            "r2_ols",
+            *(param_keys or []),
+        ],
     )
 
-    idx = values_cols
+    component_order = [
+        (variable, variable) for variable in values_cols
+    ] + [
+        (values_cols[i], values_cols[j])
+        for i in range(n_variables)
+        for j in range(i + 1, n_variables)
+    ]
+    component_rank = {
+        pair: rank for rank, pair in enumerate(component_order)
+    }
+    summary["_component_rank"] = [
+        component_rank[(var_i, var_j)]
+        for var_i, var_j in zip(summary["var_i"], summary["var_j"])
+    ]
+    summary = (
+        summary.sort_values("_component_rank")
+        .drop(columns="_component_rank")
+        .reset_index(drop=True)
+    )
+
     param_mats = {}
-    for k in (param_keys or []):
-        mat = pd.DataFrame(np.nan, index=idx, columns=idx, dtype=float)
-        for a in idx:
-            for b in idx:
-                if (a, b) in results:
-                    params_ab = results[(a, b)][3]
-                    mat.loc[a, b] = float(params_ab.get(k, np.nan))
-        param_mats[k] = mat
+    for key in (param_keys or []):
+        matrix = pd.DataFrame(
+            np.nan,
+            index=values_cols,
+            columns=values_cols,
+            dtype=float,
+        )
+        for var_i in values_cols:
+            for var_j in values_cols:
+                matrix.loc[var_i, var_j] = float(
+                    results[(var_i, var_j)][3].get(key, np.nan)
+                )
+        param_mats[key] = matrix
 
-    r2_wls_mat = pd.DataFrame(np.nan, index=idx, columns=idx, dtype=float)
-    r2_ols_mat = pd.DataFrame(np.nan, index=idx, columns=idx, dtype=float)
-    for a in idx:
-        for b in idx:
-            if (a, b) in results:
-                _, _, _, _, r2w, r2o = results[(a, b)]
-                r2_wls_mat.loc[a, b] = float(r2w)
-                r2_ols_mat.loc[a, b] = float(r2o)
+    r2_wls_mat = pd.DataFrame(
+        np.nan,
+        index=values_cols,
+        columns=values_cols,
+        dtype=float,
+    )
+    r2_ols_mat = pd.DataFrame(
+        np.nan,
+        index=values_cols,
+        columns=values_cols,
+        dtype=float,
+    )
 
-    r2_mats = {"r2_wls": r2_wls_mat, "r2_ols": r2_ols_mat}
+    for var_i in values_cols:
+        for var_j in values_cols:
+            result = results[(var_i, var_j)]
+            r2_wls_mat.loc[var_i, var_j] = float(result[4])
+            r2_ols_mat.loc[var_i, var_j] = float(result[5])
+
+    r2_mats = {
+        "r2_wls": r2_wls_mat,
+        "r2_ols": r2_ols_mat,
+    }
 
     if plot_matrix:
-        fn = CORRELATION_MODELS[model_type]
         nmax = int(np.ceil(float(max_distance) / float(bin_size)))
-        x_plot_max = float(np.max(_make_lag_axis(nmax, bin_size, lag_repr=lag_repr)) + bin_size / 2.0)
+        x_plot_max = float(
+            np.max(_make_lag_axis(nmax, bin_size, lag_repr=lag_repr))
+            + 0.5 * float(bin_size)
+        )
         xfit = np.linspace(0.0, x_plot_max, 600)
+        model_fn = CORRELATION_MODELS[model_type]
 
         fig, axes = plt.subplots(
-            p, p, figsize=(2.4 * p, 2.4 * p), dpi=200, sharex=False, sharey=True
+            n_variables,
+            n_variables,
+            figsize=(2.4 * n_variables, 2.4 * n_variables),
+            dpi=200,
+            sharex=False,
+            sharey=True,
         )
-
-        if p == 1:
+        if n_variables == 1:
             axes = np.array([[axes]])
 
-        for i, vi in enumerate(values_cols):
-            for j, vj in enumerate(values_cols):
+        for i, var_i in enumerate(values_cols):
+            for j, var_j in enumerate(values_cols):
                 ax = axes[i, j]
-
                 if j > i:
                     ax.set_axis_off()
                     continue
 
-                res = results.get((vi, vj), None)
-                if res is None:
-                    ax.set_axis_off()
-                    continue
+                result = results[(var_i, var_j)]
+                h_lag, _, rho, params, _, _ = result
+                theta = theta_from_params(params, model_type)
+                fitted = model_fn(xfit, *theta)
 
-                h_lag, n_obs, rho_ij, params_ij, r2w, r2o = res
-                h = h_lag.ravel()
-                g = rho_ij.ravel()
-
-                theta = theta_from_params(params_ij, model_type)
-                gfit = fn(xfit, *theta)
-
-                ax.plot(h, g, 'o', ms=2.5, markeredgecolor='black')
-
+                ax.plot(
+                    h_lag.ravel(),
+                    rho.ravel(),
+                    "o",
+                    ms=2.5,
+                    markeredgecolor="black",
+                )
                 _plot_correlation_model_piecewise(
-                    ax, xfit, gfit, params_ij,
-                    color='k', lw=0.8, ls='-', zorder=2,
-                    show_zero_point=True
+                    ax,
+                    xfit,
+                    fitted,
+                    params,
+                    color="k",
+                    lw=0.8,
+                    ls="-",
+                    zorder=2,
+                    show_zero_point=True,
                 )
 
-                ax.set_title(f"{vi} × {vj}" if i != j else vi, fontsize=8)
-                ax.set_xlim(0, x_plot_max)
-                ax.set_ylim(-1, 1)
-                ax.grid(True, linestyle='--', alpha=0.2)
+                ax.set_title(
+                    f"{var_i} × {var_j}" if i != j else var_i,
+                    fontsize=8,
+                )
+                ax.set_xlim(0.0, x_plot_max)
+                ax.set_ylim(-1.0, 1.0)
+                ax.grid(True, linestyle="--", alpha=0.2)
 
-                if i == p - 1:
+                if i == n_variables - 1:
                     ax.set_xlabel("lag", fontsize=8)
                 if j == 0:
-                    ax.set_ylabel("ρ", fontsize=8)
+                    ax.set_ylabel(r"$\rho$", fontsize=8)
 
         plt.tight_layout()
         plt.show()
+        plt.close(fig)
 
     return summary, results, param_mats, r2_mats
