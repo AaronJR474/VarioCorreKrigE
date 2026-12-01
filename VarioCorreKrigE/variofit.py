@@ -1164,34 +1164,39 @@ def _plot_correlation_model_piecewise(ax, x, y, params, color="k", lw=2.0, ls="-
         )
 
 # Pair construction and binning helpers
-def _make_lag_axis(nmax, bin_size, lag_repr="center"):
-    """
-    Construct the representative lag value for each equal-width bin.
+def _make_lag_axis(nmax, bin_size, lag_repr="center", max_distance=None):
+    """Return representative lags for ``nmax`` equal-width bins.
+
+    Bins are ``[k * bin_size, (k + 1) * bin_size)``, with the last bin
+    truncated at ``max_distance`` when supplied. The upper endpoint is
+    inclusive for pairs exactly at ``max_distance``.
 
     Parameters
     ----------
     nmax : int
-        Number of bins.
+        Number of lag bins.
     bin_size : float
-        Bin width.
-    lag_repr : {"center", "edge", "upper"}, default "center"
-        Representative lag attached to each bin:
-        - "center": midpoint of [k*bin_size, (k+1)*bin_size)
-        - "edge" / "upper": upper edge of [k*bin_size, (k+1)*bin_size)
+        Bin width in the units of the distance metric.
+    lag_repr : {'center', 'edge', 'upper'}, default 'center'
+        Use bin midpoint ('center') or upper boundary ('edge'/'upper').
+    max_distance : float or None, default None
+        Maximum retained lag; also the upper edge of a truncated last bin.
 
     Returns
     -------
-    h_full : ndarray, shape (nmax,)
-        Representative lag values for bins 0..nmax-1.
+    ndarray, shape (nmax,)
+        Representative lag of each bin.
     """
     lag_repr = str(lag_repr).lower().strip()
-
+    lower = np.arange(nmax, dtype=float) * float(bin_size)
+    upper = lower + float(bin_size)
+    if max_distance is not None:
+        upper = np.minimum(upper, float(max_distance))
     if lag_repr == "center":
-        return (bin_size / 2.0) + np.arange(nmax, dtype=float) * float(bin_size)
-    elif lag_repr in ("edge", "upper"):
-        return np.arange(1, nmax + 1, dtype=float) * float(bin_size)
-    else:
-        raise ValueError("lag_repr must be one of {'center', 'edge', 'upper'}.")
+        return (lower + upper) / 2.0
+    if lag_repr in ("edge", "upper"):
+        return upper
+    raise ValueError("lag_repr must be one of {'center', 'edge', 'upper'}.")
 
 def _prepare_balltree_lag_search(
     coordinates,
@@ -1476,7 +1481,7 @@ def _iter_unique_balltree_pairs(
             points[start:stop],
             r=search_radius,
             return_distance=True,
-            sort_results=True,
+            sort_results=(max_neighbors is not None),
         )
 
         i_parts = []
@@ -1695,7 +1700,7 @@ def _binned_semivariogram_from_pairs(
     bin_idx = np.floor(d_use / float(bin_size)).astype(int)
     bin_idx = np.minimum(bin_idx, nmax - 1)
 
-    h_full = _make_lag_axis(nmax, bin_size, lag_repr=lag_repr)
+    h_full = _make_lag_axis(nmax, bin_size, lag_repr=lag_repr, max_distance=max_distance)
     counts = np.bincount(bin_idx, minlength=nmax).astype(float)
 
     gamma_full = np.full(nmax, np.nan, dtype=float)
@@ -1767,7 +1772,8 @@ def variofit(values, coordinates, distance_type, max_distance, bin_size, estimat
              weight_params, xmax_factor=2.0, fix_nugget=True, fix_sill=False, plot=False, plot_path=None,
              balltree_leaf_size=40, max_neighbors=None,
              bootstrap=None, bootstrap_method="pair", bootstrap_ci=(2.5, 97.5), random_state=None,
-             transform=None, lag_repr="center", query_chunk_size=512):
+             transform=None, lag_repr="center", query_chunk_size=512,
+             fit_method=None, likelihood_options=None, axes=None):
     """
     Compute an experimental semivariogram and fit a user-selected variogram model,
     optionally with bootstrap resampling for uncertainty quantification.
@@ -1889,6 +1895,25 @@ def variofit(values, coordinates, distance_type, max_distance, bin_size, estimat
             c0_corr = c0 / (c0 + b)
             b_corr  = b  / (c0 + b)
         with all range/shape parameters unchanged.
+
+    fit_method : {None, 'ols', 'wls', 'ml', 'reml', 'composite'}, default None
+        None retains the legacy weighted/ordinary least-squares behavior.
+        'ols' requires no nontrivial ``weight_fn``; 'wls' requires one.
+        ML/REML/pairwise composite likelihood fit the ORIGINAL measured
+        values under a valid stationary Gaussian covariance, rather than
+        fitting a Gaussian likelihood to estimated variogram-bin ordinates.
+        Likelihood methods need Cartesian/Euclidean coordinates and an
+        admissible Euclidean covariance kernel. Experimental semivariogram
+        estimates and descriptive fit metrics remain available.
+    likelihood_options : dict or None, default None
+        Advanced Gaussian-likelihood controls passed to the shared estimator,
+        such as a user-defined mean design, observation-error variances,
+        parameter bounds and a fixed composite-pair graph. These options are
+        ignored under legacy OLS/WLS. Ordinary pair/bootstrap uncertainty
+        must not be interpreted as Gaussian composite-likelihood uncertainty.
+    axes : sequence of two Matplotlib axes or None, default None
+        Plot into these existing axes when ``plot=True``; axes stay editable
+        after return. Existing automatic plotting behavior is unchanged.
 
     Returns
     -------
@@ -2042,6 +2067,25 @@ def variofit(values, coordinates, distance_type, max_distance, bin_size, estimat
             "Check the data, bin_size, max_distance, and the available pair structure."
         )
 
+    if fit_method is not None and str(fit_method).lower() not in ('ols','wls','ml','reml','composite'):
+        raise ValueError("fit_method must be None, 'ols', 'wls', 'ml', 'reml', or 'composite'.")
+    # An explicit method must not contradict the weighting convention.
+    # None retains every legacy OLS/WLS setting unchanged.
+    if fit_method is not None and str(fit_method).lower() in ('ols', 'wls'):
+        has_weights = weight_fn is not None and str(weight_fn).lower() != 'ols'
+        if str(fit_method).lower() == 'ols' and has_weights:
+            raise ValueError("fit_method='ols' conflicts with a non-OLS weight_fn.")
+        if str(fit_method).lower() == 'wls' and not has_weights:
+            raise ValueError("fit_method='wls' requires a non-OLS weight_fn.")
+    likelihood_method = str(fit_method).lower() in ('ml','reml','composite')
+    if likelihood_method:
+        if distance_type not in ('cartesian','euclidean'):
+            raise ValueError('Gaussian spatial likelihood requires projected Euclidean coordinates.')
+        if model_type not in ('exponential','spherical','gaussian','cubic','powered_exponential','matern'):
+            raise ValueError('The selected angular model is not a PSD Euclidean Gaussian covariance.')
+        if bootstrap is not None:
+            raise ValueError('Pair/site bootstrap does not quantify Gaussian-likelihood uncertainty. '
+                             'Use dependence-preserving parametric bootstrap instead.')
     # -------------------------------------------------
     # main fit
     # -------------------------------------------------
@@ -2065,37 +2109,48 @@ def variofit(values, coordinates, distance_type, max_distance, bin_size, estimat
             h, m, weight_type=weight_fn, weight_params=weight_params_fit
         )
 
-    if fix_sill and not fix_nugget:
-        # Enforce total sill = 1, so c0 = 1 - b
-        x0_full, bounds_full = make_init_and_bounds(
-            model_type, h, g, xmax_factor, fix_nugget=False, fix_sill=False
-        )
-        x0, bounds = _compress_init_bounds_fixed_total_sill(model_type, x0_full, bounds_full)
-
-        res = minimize(
-            fun=lambda th: _objective_func_fixed_total_sill(
-                th, h, g, weights, model_type, semivariomodel_fn
-            ),
-            x0=x0,
-            bounds=bounds,
-        )
-        if not res.success:
-            raise RuntimeError(f"Variogram-model optimization failed: {res.message}")
-        theta_hat = np.asarray(_expand_theta_fixed_total_sill(model_type, res.x), float)
-
+    if likelihood_method:
+        from .anisofit import fit_isotropic_likelihood
+        params_likelihood, likelihood_diagnostics = fit_isotropic_likelihood(
+            coords, values, model_type=model_type, method=str(fit_method).lower(),
+            initial={'r':max(float(np.median(h)),1.e-3),
+                     'c0':1. if fix_sill else max(float(np.var(values)),.05),
+                     'b':0. if fix_nugget else max(float(np.var(values))*.08,.002)},
+            fix_nugget=fix_nugget, fix_sill=fix_sill,
+            likelihood_options=likelihood_options)
+        theta_hat=np.asarray(theta_from_params(params_likelihood,model_type),float)
     else:
-        x0, bounds = make_init_and_bounds(
-            model_type, h, g, xmax_factor, fix_nugget, fix_sill
-        )
+        if fix_sill and not fix_nugget:
+            # Enforce total sill = 1, so c0 = 1 - b
+            x0_full, bounds_full = make_init_and_bounds(
+                model_type, h, g, xmax_factor, fix_nugget=False, fix_sill=False
+            )
+            x0, bounds = _compress_init_bounds_fixed_total_sill(model_type, x0_full, bounds_full)
 
-        res = minimize(
-            fun=lambda th: objective_func(th, h, g, weights, semivariomodel_fn),
-            x0=x0,
-            bounds=bounds,
-        )
-        if not res.success:
-            raise RuntimeError(f"Variogram-model optimization failed: {res.message}")
-        theta_hat = np.asarray(res.x, float)
+            res = minimize(
+                fun=lambda th: _objective_func_fixed_total_sill(
+                    th, h, g, weights, model_type, semivariomodel_fn
+                ),
+                x0=x0,
+                bounds=bounds,
+            )
+            if not res.success:
+                raise RuntimeError(f"Variogram-model optimization failed: {res.message}")
+            theta_hat = np.asarray(_expand_theta_fixed_total_sill(model_type, res.x), float)
+
+        else:
+            x0, bounds = make_init_and_bounds(
+                model_type, h, g, xmax_factor, fix_nugget, fix_sill
+            )
+
+            res = minimize(
+                fun=lambda th: objective_func(th, h, g, weights, semivariomodel_fn),
+                x0=x0,
+                bounds=bounds,
+            )
+            if not res.success:
+                raise RuntimeError(f"Variogram-model optimization failed: {res.message}")
+            theta_hat = np.asarray(res.x, float)
 
     # raw semivariogram-space fit diagnostics
     g_fit_bins_raw = semivariomodel_fn(h, *theta_hat)
@@ -2103,6 +2158,10 @@ def variofit(values, coordinates, distance_type, max_distance, bin_size, estimat
     r2_ols = r2_score_weighted(g, g_fit_bins_raw, w=None)
 
     params_raw = pack_params(model_type, theta_hat)
+    if likelihood_method:
+        params_raw['estimation'] = {'method':str(fit_method).lower(),
+                                    'nll':likelihood_diagnostics['nll'],
+                                    'diagnostics':likelihood_diagnostics}
     xlag_fit = np.linspace(0.0, float(np.max(h_lag[:, 0]) + bin_size / 2.0), 1000)
     gamma_pred_raw = semivariomodel_fn(xlag_fit, *theta_hat)
 
@@ -2303,10 +2362,18 @@ def variofit(values, coordinates, distance_type, max_distance, bin_size, estimat
     # plot
     # -------------------------------------------------
     if plot:
-        fig = plt.figure(figsize=(12, 7), dpi=200)
-        gs_plot = gridspec.GridSpec(2, 1, height_ratios=[1, 3])
-
-        ax0 = plt.subplot(gs_plot[0])
+        # Existing plotting layout is unchanged. When the caller supplies two
+        # Matplotlib axes, draw onto them without closing their figure, so
+        # publication-specific adjustments remain under the user's control.
+        if axes is None:
+            fig = plt.figure(figsize=(12, 7), dpi=200)
+            gs_plot = gridspec.GridSpec(2, 1, height_ratios=[1, 3])
+            ax0 = plt.subplot(gs_plot[0])
+        else:
+            if len(axes) != 2 or axes[0].figure is not axes[1].figure:
+                raise ValueError('axes must be two axes belonging to one Matplotlib figure.')
+            ax0, ax1 = axes
+            fig = ax0.figure
         ax0.bar(
             h_lag[:, 0],
             n_obs[:, 0],
@@ -2316,7 +2383,8 @@ def variofit(values, coordinates, distance_type, max_distance, bin_size, estimat
         )
         ax0.grid(which="minor")
 
-        ax1 = plt.subplot(gs_plot[1], sharex=ax0)
+        if axes is None:
+            ax1 = plt.subplot(gs_plot[1], sharex=ax0)
 
         # experimental points
         ax1.plot(
@@ -2358,6 +2426,11 @@ def variofit(values, coordinates, distance_type, max_distance, bin_size, estimat
                 )
 
         # main fitted curve
+        if fit_method in ('ml', 'reml', 'composite'):
+            fit_label = (f'{fit_method.upper()} model, descriptive '
+                         rf'$R^2$ (lag bins) = {r2_ols:.2f}')
+        else:
+            fit_label = r"Model, $R^2$ (WLS|OLS) = %.2f|%.2f" % (r2_wls, r2_ols)
         if transform is None:
             _plot_variogram_model_piecewise(
                 ax1,
@@ -2367,7 +2440,7 @@ def variofit(values, coordinates, distance_type, max_distance, bin_size, estimat
                 color="k",
                 lw=2.0,
                 ls="-",
-                label=r"Model, $R^2$ (WLS|OLS) = %.2f|%.2f" % (r2_wls, r2_ols),
+                label=fit_label,
                 zorder=4,
                 show_zero_point=True
             )
@@ -2380,7 +2453,7 @@ def variofit(values, coordinates, distance_type, max_distance, bin_size, estimat
                 color="k",
                 lw=2.0,
                 ls="-",
-                label=r"Model, $R^2$ (WLS|OLS) = %.2f|%.2f" % (r2_wls, r2_ols),
+                label=fit_label,
                 zorder=4,
                 show_zero_point=True
             )
@@ -2452,9 +2525,9 @@ def variofit(values, coordinates, distance_type, max_distance, bin_size, estimat
 
         if plot_path is not None:
             fig.savefig(plot_path, dpi=200, bbox_inches="tight")
-            plt.close(fig)
-        else:
+        elif axes is None:
             plt.show()
+        if axes is None:
             plt.close(fig)
     return h_lag, n_obs, gamma, params, r2_wls, r2_ols
 
@@ -2481,17 +2554,20 @@ def variofitpool(
     transform=None,
     lag_repr="center",
     query_chunk_size=512,
+    bootstrap=None, bootstrap_method="pair", bootstrap_ci=(2.5, 97.5), random_state=None,
 ):
     """
-    Fit one stationary variogram to spatial pairs pooled across independent groups.
+    Fit one stationary variogram to within-group spatial pairs pooled across fields.
 
-    Spatial pairs are constructed only within each level of `index_col` and are
-    pooled before lag binning and model fitting. No cross-group pair is ever
-    formed. This is intended for repeated spatial fields such as event-specific
-    ground-motion residuals, where each event represents a realization of the
-    same underlying stationary spatial process.
+    Spatial pairs are constructed only within each level of `index_col`,
+    and lag-bin statistics are pooled before fitting a common stationary
+    variogram. No pairs are formed between groups. This is useful for
+    collections of event-specific ground-motion residual fields. The common
+    model is a pooled descriptive approximation when spatial structure differs
+    across events, rather than a separate fit to each event.
 
-    For the Matheron estimator, the pooled experimental semivariogram is
+    For the Matheron estimator, pair contributions are accumulated directly
+    into lag bins without storing the full pair population. Its estimator is
 
         gamma_hat(h)
             = [sum_e sum_(j,k in B_h,e) 0.5 * (z_ej - z_ek)^2]
@@ -2504,9 +2580,10 @@ def variofitpool(
     within-event pairs to a lag bin contribute proportionally more information
     to that bin.
 
-    For Cressie-Hawkins and Dowd, all within-group increments belonging to a lag
-    bin are pooled first and the selected robust estimator is applied to the
-    pooled increment sample.
+    For Cressie-Hawkins and Dowd, within-group increments are collected across
+    groups and the selected robust estimator is applied to the pooled sample
+    in each bin. These estimators still require memory proportional to the
+    retained pair population.
 
     Parameters
     ----------
@@ -2516,8 +2593,11 @@ def variofitpool(
         Column containing the scalar field to variogram, e.g. a standardized
         within-event residual such as 'pSA_1.0'.
     index_col : str
-        Column defining independent realizations, e.g. 'evid'. Only observations
-        having the same value of `index_col` can form spatial pairs.
+        Column identifying one spatial field, e.g. the rupture identifier when
+        each rupture contributes one realization-averaged or sampled field.
+        Only observations in the same group form pairs. Do not combine several
+        raw realizations under one group ID without first aggregating them:
+        this would create pairs across different realizations.
     coord_cols : tuple[str, str], list[str], or str
         Coordinate columns interpreted according to `distance_type`:
 
@@ -2544,7 +2624,7 @@ def variofitpool(
         Lag-bin weighting used in the WLS model fit.
     weight_params : list, dict, or None, default None
         Parameters controlling `weight_fn`.
-    xmax_factor : float, default 2.0
+    xmax_factor : float or None, default 2.0
         Multiplier used by `make_init_and_bounds` for the upper range bound.
     fix_nugget : bool, default True
         If True, fix the nugget parameter to zero.
@@ -2569,6 +2649,24 @@ def variofitpool(
     query_chunk_size : int, default 512
         Number of source observations passed to each BallTree radius query.
 
+    bootstrap : int, 'all', or None, default None
+        Number of bootstrap replicates. None disables resampling. With
+        bootstrap_method='index', the value caps the number of distinct
+        omitted groups; 'all' evaluates every leave-one-group-out fit.
+    bootstrap_method : {'pair', 'point', 'index'}, default 'pair'
+        'pair' resamples pooled within-group spatial pairs with replacement;
+        'point' resamples sites with replacement separately within each group
+        (and may create repeated coordinates);
+        'index' removes one complete group per replicate (leave-one-index-out
+        sensitivity, i.e. a jackknife, not a conventional bootstrap).
+        Exact pair resampling and the robust estimators may require substantial
+        memory; point and index methods rebuild the within-group pairs.
+    bootstrap_ci : tuple of float, default (2.5, 97.5)
+        Pointwise percentile limits of the replicate curves. For 'index', these
+        describe a sensitivity envelope, NOT a bootstrap confidence interval.
+    random_state : int or None, default None
+        Reproducible sampling seed. Full index omission is deterministic.
+
     Returns
     -------
     h_lag : ndarray, shape (k, 1)
@@ -2579,7 +2677,9 @@ def variofitpool(
         Pooled experimental semivariance, or correlation if
         `transform='correlation'`.
     params : dict
-        Fitted stationary model parameters.
+        Fitted stationary model parameters. When resampling is enabled,
+        params["bootstrap"] contains the replicate curves, fitted parameters,
+        summaries and any omitted group identifiers.
     r2_wls : float
         Weighted R-squared of the fitted model.
     r2_ols : float
@@ -2593,7 +2693,13 @@ def variofitpool(
     - `variofitpool` constructs pairs independently within each group but fits
       one common stationary variogram to the pooled pair population.
 
-    The pooled experimental estimator is pair-weighted rather than event-weighted.
+    The pooled estimator is pair-weighted rather than event-weighted; groups
+    with more valid pairs contribute more strongly. When
+    ``transform='correlation'``, normalization uses the fitted pooled sill,
+    not the individual group variances. An interpretable stationary correlation
+    therefore requires adequately detrended residuals and a reasonably common
+    covariance structure across groups. Use ``max_neighbors=None`` for exact
+    pooling; a finite neighbour cap is an order-dependent approximation.
     """
     _validate_transform(transform)
 
@@ -2682,8 +2788,8 @@ def variofitpool(
 
         return gdf[col].to_numpy(dtype=float)
 
-    work = df.copy()
-    work = work.loc[work[index_col].notna()]
+    # Grouping is read-only; do not duplicate the full input dataframe.
+    work = df.loc[df[index_col].notna()]
 
     gb = work.groupby(
         index_col,
@@ -2691,8 +2797,15 @@ def variofitpool(
         observed=False,
     )
 
-    distance_parts = []
-    increment_parts = []
+    # Stream the classical estimator directly into lag bins. Robust estimators
+    # still require the pooled increment samples within each bin.
+    nmax = int(np.ceil(float(max_distance) / float(bin_size)))
+    if estimator_type == "Matheron":
+        pooled_sum = np.zeros(nmax, dtype=np.float64)
+        pooled_count = np.zeros(nmax, dtype=np.int64)
+    else:
+        distance_parts = []
+        increment_parts = []
 
     group_iter = gb
 
@@ -2725,41 +2838,46 @@ def variofitpool(
         vals = vals[valid]
         coords = coords[valid]
 
-        d_g, dz_g = _build_pair_arrays(
-            vals,
-            coords,
-            dt_pass,
-            max_distance,
-            bin_size,
-            balltree_leaf_size=balltree_leaf_size,
-            max_neighbors=max_neighbors,
-            query_chunk_size=query_chunk_size,
-        )
+        if estimator_type == "Matheron":
+            for i_idx, j_idx, d_g in _iter_unique_balltree_pairs(
+                coords, dt_pass, max_distance, bin_size,
+                balltree_leaf_size=balltree_leaf_size,
+                max_neighbors=max_neighbors,
+                query_chunk_size=query_chunk_size,
+            ):
+                bin_idx = np.minimum(
+                    np.floor(d_g / float(bin_size)).astype(np.intp), nmax - 1
+                )
+                increments = vals[i_idx] - vals[j_idx]
+                pooled_sum += np.bincount(
+                    bin_idx, weights=0.5 * increments**2, minlength=nmax
+                )
+                pooled_count += np.bincount(bin_idx, minlength=nmax)
+        else:
+            d_g, dz_g = _build_pair_arrays(
+                vals, coords, dt_pass, max_distance, bin_size,
+                balltree_leaf_size=balltree_leaf_size,
+                max_neighbors=max_neighbors,
+                query_chunk_size=query_chunk_size,
+            )
+            if d_g.size:
+                distance_parts.append(d_g)
+                increment_parts.append(dz_g)
 
-        if d_g.size == 0:
-            continue
-
-        distance_parts.append(d_g)
-        increment_parts.append(dz_g)
-
-    if not distance_parts:
-        raise ValueError(
-            "No valid within-group spatial pairs were found. "
-            "Check index_col, coordinates, max_distance, and the "
-            "available observations per group."
-        )
-
-    d = np.concatenate(distance_parts)
-    dz = np.concatenate(increment_parts)
-
-    _, _, _, h_lag, n_obs, gamma_raw = \
-        _binned_semivariogram_from_pairs(
-            d,
-            dz,
-            bin_size,
-            max_distance,
-            estimator_type,
-            semivarioest_fn,
+    if estimator_type == "Matheron":
+        keep = pooled_count > 0
+        if not np.any(keep):
+            raise ValueError("No valid within-group spatial pairs were found.")
+        h_lag = _make_lag_axis(nmax, bin_size, lag_repr=lag_repr, max_distance=max_distance)[keep].reshape(-1, 1)
+        n_obs = pooled_count[keep].astype(float).reshape(-1, 1)
+        gamma_raw = (pooled_sum[keep] / pooled_count[keep]).reshape(-1, 1)
+    else:
+        if not distance_parts:
+            raise ValueError("No valid within-group spatial pairs were found.")
+        d = np.concatenate(distance_parts)
+        dz = np.concatenate(increment_parts)
+        _, _, _, h_lag, n_obs, gamma_raw = _binned_semivariogram_from_pairs(
+            d, dz, bin_size, max_distance, estimator_type, semivarioest_fn,
             lag_repr=lag_repr,
         )
 
@@ -2907,14 +3025,7 @@ def variofitpool(
         theta_hat,
     )
 
-    xlag_fit = np.linspace(
-        0.0,
-        float(
-            np.max(h_lag[:, 0])
-            + bin_size / 2.0
-        ),
-        1000,
-    )
+    xlag_fit = np.linspace(0.0, float(max_distance), 1000)
 
     gamma_pred_raw = semivariomodel_fn(
         xlag_fit,
@@ -2954,6 +3065,22 @@ def variofitpool(
             params,
             transform="correlation",
         )
+
+    boot = None
+    if bootstrap is not None:
+        boot = _bootstrap_variofitpool(
+            df=df, values_col=values_col, index_col=index_col, coord_cols=coord_cols,
+            distance_type=dt_pass, max_distance=max_distance, bin_size=bin_size,
+            estimator_type=estimator_type, model_type=model_type, weight_fn=weight_fn,
+            weight_params=weight_params, xmax_factor=xmax_factor, fix_nugget=fix_nugget,
+            fix_sill=fix_sill, transform=transform, lag_repr=lag_repr,
+            balltree_leaf_size=balltree_leaf_size, max_neighbors=max_neighbors,
+            query_chunk_size=query_chunk_size, bootstrap=bootstrap,
+            bootstrap_method=bootstrap_method, bootstrap_ci=bootstrap_ci,
+            random_state=random_state, xlag_fit=xlag_fit, params=params,
+            h_lag=h_lag, n_obs=n_obs,
+        )
+        params["bootstrap"] = boot
 
     if plot:
         fig = plt.figure(
@@ -2998,6 +3125,23 @@ def variofitpool(
             zorder=5,
         )
 
+        if boot is not None:
+            first = True
+            for curve in boot["model_samples"]:
+                if np.any(np.isfinite(curve)):
+                    ax1.plot(xlag_fit, curve, color="0.7", lw=0.8, alpha=0.2,
+                             label="Resampled fits" if first else None, zorder=1)
+                    first = False
+            if np.any(np.isfinite(boot["model_q05"])):
+                label = (f"Leave-one-index-out {boot['ci'][0]:g}-{boot['ci'][1]:g}% envelope"
+                         if boot["method"] == "index" else
+                         f"Bootstrap {boot['ci'][0]:g}-{boot['ci'][1]:g}% CI")
+                ax1.fill_between(xlag_fit, boot["model_q05"], boot["model_q95"],
+                                 color="tab:orange", alpha=0.2, label=label, zorder=2)
+            if np.any(np.isfinite(boot["model_mean"])):
+                ax1.plot(xlag_fit, boot["model_mean"], color="tab:orange", lw=2,
+                         label="Replicate mean", zorder=3)
+
         if transform is None:
             _plot_variogram_model_piecewise(
                 ax1,
@@ -3039,22 +3183,15 @@ def variofitpool(
             visible=False,
         )
 
-        ax0.set_ylabel(
-            "Number of Lags, N"
-        )
+        ax0.set_ylabel("Number of Lags, N")
 
-        ax0.set_ylim(
-            0,
-            max(n_obs[:, 0]),
-        )
+        ax0.set_ylim(0, max(n_obs[:, 0]))
+        # Avoid overlapping the top-panel zero tick with the lower-panel labels.
+        yticks = ax0.get_yticks()
+        if yticks.size > 1:
+            ax0.set_yticks(yticks[1:])
 
-        ax1.set_xlim(
-            0,
-            float(
-                np.max(h_lag[:, 0])
-                + bin_size / 2.0
-            ),
-        )
+        ax1.set_xlim(0, float(max_distance))
 
         ax1.set_xlabel(
             "lag distance"
@@ -3193,6 +3330,209 @@ def variofitpool(
     )
 
 # Grouped variogram fitting
+
+def _bootstrap_variofitpool(
+    df, values_col, index_col, coord_cols, distance_type, max_distance, bin_size,
+    estimator_type, model_type, weight_fn, weight_params, xmax_factor,
+    fix_nugget, fix_sill, transform, lag_repr, balltree_leaf_size,
+    max_neighbors, query_chunk_size, bootstrap, bootstrap_method, bootstrap_ci,
+    random_state, xlag_fit, params, h_lag, n_obs,
+):
+    """Resample a pooled variogram without ever creating cross-group pairs.
+
+    Pair and point are ordinary nonparametric bootstraps. Index removes one
+    whole independent field per replicate, so its percentiles are a
+    leave-one-group-out sensitivity envelope, not confidence limits.
+    """
+    method = str(bootstrap_method).lower().strip()
+    if method not in ("pair", "point", "index"):
+        raise ValueError("bootstrap_method must be 'pair', 'point', or 'index'.")
+    qlo, qhi = map(float, bootstrap_ci)
+    if not 0 <= qlo < qhi <= 100:
+        raise ValueError("bootstrap_ci must satisfy 0 <= lower < upper <= 100.")
+
+    groups = list(df.groupby(index_col, sort=False, observed=True, dropna=True))
+    if method == "index" and len(groups) < 2:
+        raise ValueError("Leave-one-index-out requires at least two independent groups.")
+    if bootstrap == "all":
+        if method != "index":
+            raise ValueError("bootstrap='all' is only valid for bootstrap_method='index'.")
+        n_boot = len(groups)
+    else:
+        n_boot = int(bootstrap)
+        if n_boot < 1:
+            raise ValueError("bootstrap must be a positive integer or 'all' for index.")
+        if method == "index":
+            n_boot = min(n_boot, len(groups))
+
+    rng = np.random.default_rng(random_state)
+    group_labels = [name for name, _ in groups]
+    omitted = None
+    if method == "index":
+        picks = (np.arange(len(groups)) if n_boot == len(groups)
+                 else rng.choice(len(groups), size=n_boot, replace=False))
+        omitted = [group_labels[int(i)] for i in picks]
+
+    nmax = int(np.ceil(max_distance / bin_size))
+    h_full = _make_lag_axis(nmax, bin_size, lag_repr=lag_repr, max_distance=max_distance)
+    counts_full = np.zeros(nmax, dtype=float)
+    counts_full[np.searchsorted(h_full, np.asarray(h_lag).ravel())] = np.asarray(n_obs).ravel()
+    experimental_boot = np.full((n_boot, nmax), np.nan)
+    model_boot = np.full((n_boot, xlag_fit.size), np.nan)
+    param_keys = [key for key, value in params.items() if np.isscalar(value)]
+    param_boot = {key: np.full(n_boot, np.nan) for key in param_keys}
+    r2w_boot, r2o_boot = np.full(n_boot, np.nan), np.full(n_boot, np.nan)
+    failure_messages = {}
+
+    if method == "pair":
+        distances, increments = [], []
+        columns = [coord_cols] if isinstance(coord_cols, str) else list(coord_cols)
+        for _, part in groups:
+            vals = part[values_col].to_numpy(float)
+            coords = part[columns].to_numpy(float)
+            valid = np.isfinite(vals) & np.isfinite(coords).all(axis=1)
+            if valid.sum() < 2:
+                continue
+            d, dz = _build_pair_arrays(
+                vals[valid], coords[valid], distance_type, max_distance, bin_size,
+                balltree_leaf_size=balltree_leaf_size, max_neighbors=max_neighbors,
+                query_chunk_size=query_chunk_size,
+            )
+            if d.size:
+                distances.append(d)
+                increments.append(dz)
+        if not distances:
+            raise ValueError("No pairs are available for pooled pair bootstrap.")
+        d_all = np.concatenate(distances)
+        dz_all = np.concatenate(increments)
+        estimator_fn = {"Matheron": matheron, "CressieHawkins": cressie_hawkins,
+                        "Dowd": dowd}[estimator_type]
+
+    # For classical Matheron, retain O(groups * lag_bins) sufficient statistics
+    # rather than rebuilding all other groups for each omitted index.
+    if method == "index" and estimator_type == "Matheron":
+        columns = [coord_cols] if isinstance(coord_cols, str) else list(coord_cols)
+        per_group_stats = []
+        total_sum = np.zeros(nmax, dtype=float)
+        total_count = np.zeros(nmax, dtype=np.int64)
+        for _, part in groups:
+            group_sum = np.zeros(nmax, dtype=float)
+            group_count = np.zeros(nmax, dtype=np.int64)
+            vals = part[values_col].to_numpy(dtype=float)
+            coords = part[columns].to_numpy(dtype=float)
+            valid = np.isfinite(vals) & np.isfinite(coords).all(axis=1)
+            if np.count_nonzero(valid) >= 2:
+                vals, coords = vals[valid], coords[valid]
+                for i, j, dist in _iter_unique_balltree_pairs(
+                    coords, distance_type, max_distance, bin_size,
+                    balltree_leaf_size=balltree_leaf_size,
+                    max_neighbors=max_neighbors, query_chunk_size=query_chunk_size,
+                ):
+                    kbin = np.minimum(np.floor(dist / bin_size).astype(np.intp), nmax - 1)
+                    group_count += np.bincount(kbin, minlength=nmax)
+                    group_sum += np.bincount(kbin, weights=0.5 * (vals[i]-vals[j])**2,
+                                             minlength=nmax)
+            per_group_stats.append((group_sum, group_count))
+            total_sum += group_sum
+            total_count += group_count
+
+    common_kwargs = dict(
+        values_col=values_col, index_col=index_col, coord_cols=coord_cols,
+        distance_type=distance_type, max_distance=max_distance, bin_size=bin_size,
+        estimator_type=estimator_type, model_type=model_type, weight_fn=weight_fn,
+        weight_params=weight_params, xmax_factor=xmax_factor, fix_nugget=fix_nugget,
+        fix_sill=fix_sill, plot=False, show_progress=False,
+        balltree_leaf_size=balltree_leaf_size, max_neighbors=max_neighbors,
+        transform=transform, lag_repr=lag_repr, query_chunk_size=query_chunk_size,
+        bootstrap=None,
+    )
+    model_fn = VARIOGRAM_MODELS[model_type]
+    for k in range(n_boot):
+        try:
+            if method == "pair":
+                draw = rng.integers(d_all.size, size=d_all.size)
+                _, _, gamma_full_b, h_b, n_b, gamma_b = _binned_semivariogram_from_pairs(
+                    d_all[draw], dz_all[draw], bin_size, max_distance,
+                    estimator_type, estimator_fn, lag_repr=lag_repr,
+                )
+                experimental_boot[k] = gamma_full_b.ravel()
+                fit = _fit_variogram_from_binned_data(
+                    h_b, n_b, gamma_b, model_type=model_type,
+                    weight_fn=weight_fn, weight_params=weight_params,
+                    xmax_factor=xmax_factor, fix_nugget=fix_nugget,
+                    fix_sill=fix_sill, transform=None,
+                )
+                _, _, _, raw_params, r2w, r2o = fit
+                if transform is None:
+                    experimental_boot[k] = gamma_full_b.ravel()
+                    pfit = raw_params
+                    curve = model_fn(xlag_fit, *theta_from_params(raw_params, model_type))
+                else:
+                    sill = _get_total_sill_from_params(raw_params)
+                    experimental_boot[k] = _gamma_to_correlation(gamma_full_b.ravel(), sill)
+                    pfit = _pack_corr_params_from_vario(model_type, raw_params)
+                    curve = _evaluate_model_from_params(model_type, xlag_fit, pfit,
+                                                        transform="correlation")
+            elif method == "index" and estimator_type == "Matheron":
+                gsum, gcnt = per_group_stats[int(picks[k])]
+                cnt = total_count - gcnt
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    gam = np.divide(total_sum - gsum, cnt,
+                                    out=np.full(nmax, np.nan), where=cnt > 0)
+                experimental_boot[k] = gam
+                fit = _fit_variogram_from_binned_data(
+                    h_full, cnt, gam, model_type=model_type, weight_fn=weight_fn,
+                    weight_params=weight_params, xmax_factor=xmax_factor,
+                    fix_nugget=fix_nugget, fix_sill=fix_sill, transform=None,
+                )
+                _, _, _, raw_params, r2w, r2o = fit
+                if transform is None:
+                    experimental_boot[k] = gam
+                    pfit = raw_params
+                else:
+                    sill = _get_total_sill_from_params(raw_params)
+                    experimental_boot[k] = _gamma_to_correlation(gam, sill)
+                    pfit = _pack_corr_params_from_vario(model_type, raw_params)
+                curve = _evaluate_model_from_params(model_type, xlag_fit, pfit,
+                                                    transform=transform)
+            else:
+                if method == "point":
+                    pieces = [part.iloc[rng.integers(len(part), size=len(part))]
+                              for _, part in groups]
+                    resampled = pd.concat(pieces, ignore_index=True)
+                else:
+                    resampled = pd.concat([part for name, part in groups
+                                           if name != omitted[k]], ignore_index=True)
+                h_b, _, experimental_b, pfit, r2w, r2o = variofitpool(
+                    df=resampled, **common_kwargs,
+                )
+                experimental_boot[k, np.searchsorted(h_full, h_b.ravel())] = experimental_b.ravel()
+                curve = _evaluate_model_from_params(model_type, xlag_fit, pfit,
+                                                    transform=transform)
+            model_boot[k] = curve
+            r2w_boot[k], r2o_boot[k] = r2w, r2o
+            for key in param_keys:
+                param_boot[key][k] = float(pfit[key])
+        except (ValueError, RuntimeError, FloatingPointError) as exc:
+            failure_messages[k] = str(exc)
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=RuntimeWarning)
+        g_mean, g_lo, g_hi, ng = _bootstrap_summary(experimental_boot, qlo, qhi)
+        m_mean, m_lo, m_hi, nm = _bootstrap_summary(model_boot, qlo, qhi)
+    if nm == 0:
+        warnings.warn("No pooled variogram resampling fits succeeded; inspect failure_messages.", RuntimeWarning)
+    return dict(
+        n_bootstrap=n_boot, method=method, ci=(qlo, qhi), random_state=random_state,
+        resampling="leave_one_index_out" if method == "index" else "bootstrap",
+        omitted_indices=omitted, successful_gamma_bootstrap=ng,
+        successful_model_bootstrap=nm, failure_messages=failure_messages,
+        h_lag_full=h_full, n_obs_full=counts_full, gamma_samples=experimental_boot,
+        gamma_mean=g_mean, gamma_q05=g_lo, gamma_q95=g_hi, xlag_fit=xlag_fit.copy(),
+        model_samples=model_boot, model_mean=m_mean, model_q05=m_lo, model_q95=m_hi,
+        param_samples=param_boot, r2_wls_samples=r2w_boot, r2_ols_samples=r2o_boot,
+    )
+
 def variofitmulti(
     df,
     values_col,
@@ -3271,7 +3611,7 @@ def variofitmulti(
         Bin weighting scheme for the WLS fit in `variofit`.
     weight_params : list, dict, or None, optional
         Parameters for `weight_fn` (e.g. {'b': 50.0, 'alpha': 1.0}). See `variofit`.
-    xmax_factor : float, default 2.0
+    xmax_factor : float or None, default 2.0
         Scaling factor used when constructing upper bounds and initial guesses
         for the model range parameter in `make_init_and_bounds`.
     fix_nugget : bool, default True
@@ -3355,7 +3695,7 @@ def variofitmulti(
 
     # full list of representative lag values (global index for wide frames)
     nmax = int(np.ceil(float(max_distance) / float(bin_size)))
-    full_h = _make_lag_axis(nmax, bin_size, lag_repr=lag_repr)
+    full_h = _make_lag_axis(nmax, bin_size, lag_repr=lag_repr, max_distance=max_distance)
     full_h = np.round(full_h, 12)
 
     # initialize wide frames with the global bin axis
@@ -3890,7 +4230,7 @@ def _binned_cross_semivariogram_from_pairs(
     bin_idx = np.floor(d_use / float(bin_size)).astype(int)
     bin_idx = np.minimum(bin_idx, nmax - 1)
 
-    h_full = _make_lag_axis(nmax, bin_size, lag_repr=lag_repr)
+    h_full = _make_lag_axis(nmax, bin_size, lag_repr=lag_repr, max_distance=max_distance)
     counts = np.bincount(bin_idx, minlength=nmax).astype(float)
 
     cp = 0.5 * dz1_use * dz2_use
@@ -4012,7 +4352,7 @@ def _stream_matheron_variogram_matrix(
         raise ValueError("max_distance / bin_size must be > 0.")
 
     n_variables = values.shape[1]
-    h_full = _make_lag_axis(nmax, bin_size, lag_repr=lag_repr)
+    h_full = _make_lag_axis(nmax, bin_size, lag_repr=lag_repr, max_distance=max_distance)
 
     cross_sum = np.zeros(
         (nmax, n_variables, n_variables), dtype=np.float64
@@ -4108,7 +4448,7 @@ def _fit_variogram_from_binned_data(
     weight_params : sequence, dict, or None, default None
         Parameters for the selected weight rule. When omitted for a weighted
         fit, the default is ``b = 0.25 * max(h)`` and ``alpha = 1``.
-    xmax_factor : float, default 2.0
+    xmax_factor : float or None, default 2.0
         Upper-range multiplier passed to `make_init_and_bounds`.
     fix_nugget : bool, default True
         If True, constrain the nugget `b` to zero.
@@ -4500,7 +4840,7 @@ def crossvariofit(
         ``[b, alpha]`` and a dictionary may contain ``{'b', 'alpha'}``.
         When omitted for a weighted fit, ``b`` defaults to
         ``0.25 * max(h)`` and ``alpha`` defaults to 1.
-    xmax_factor : float, default 2.0
+    xmax_factor : float or None, default 2.0
         Range-bound multiplier used during model fitting.
     fix_nugget : bool, default True
         If True, constrain the nugget to zero.
@@ -4661,7 +5001,7 @@ def multicrossvariofit(
         Bin-weighting rule used in every component fit.
     weight_params : sequence, dict, or None, default None
         Parameters passed to `compute_distance_weights`.
-    xmax_factor : float, default 2.0
+    xmax_factor : float or None, default 2.0
         Range-bound multiplier used by each model fit.
     fix_nugget : bool, default True
         If True, constrain every component nugget to zero.
@@ -5046,3 +5386,58 @@ def multicrossvariofit(
         plt.close(fig)
 
     return summary, results, param_mats, r2_mats
+
+
+# Directional variograms keep the public entry point beside variofit and variofitpool.
+def variofitdirect(
+    df=None, values_col=None, index_col=None, coord_cols=None,
+    distance_type="cartesian", max_distance=None, bin_size=None,
+    estimator_type="Matheron", model_type="exponential",
+    weight_fn=None, weight_params=None, xmax_factor=2.0,
+    fix_nugget=True, fix_sill=False,
+    azimuth=0.0, tolerance=22.5, bandwidth=None, dip=0.0,
+    mode="index", plot=False, plot_path=None, show_progress=False,
+    balltree_leaf_size=40, max_neighbors=None, transform=None,
+    lag_repr="center", query_chunk_size=64, on_error="raise",
+    values=None, coordinates=None, vertical_scale=1.0,
+    dip_tolerance=None, horizontal_bandwidth=None, vertical_bandwidth=None,
+):
+    """Fit 2D/3D directional semivariograms using the established variofit models.
+
+    In ``mode='index'``, fit the directional variograms of one field. In
+    ``mode='pool'``, form pairs within each independent ``index_col`` group
+    and aggregate those pair contributions before fitting. Repeated coordinate
+    geometries are reused automatically for Matheron's estimator. The output
+    is ``summary, n_obs, gamma, results`` in the established four-part form.
+
+    ``azimuth`` is clockwise from north; in 3D, ``dip`` and coordinate depth
+    are positive downward. ``tolerance``/``bandwidth`` specify the legacy
+    cone; ``dip_tolerance`` and split transverse bandwidths enable the more
+    flexible 3D selector. All distance units must agree. ``xmax_factor=None``
+    leaves the upper range bound open. With ``weight_fn=None``, fitting is OLS.
+
+    This function fits each specified direction separately; the resulting
+    directional parameter sets are not a joint positive-semidefinite covariance
+    model. Directional bootstrapping is deliberately not included here.
+    See ``aniso_utils.variofitdirect`` for the full input and output contract,
+    including geometric restrictions and pooling semantics.
+    """
+    if __package__:
+        from .aniso_utils import variofitdirect as _directional
+    else:
+        from aniso_utils import variofitdirect as _directional
+    return _directional(
+        df=df, values_col=values_col, index_col=index_col, coord_cols=coord_cols,
+        distance_type=distance_type, max_distance=max_distance, bin_size=bin_size,
+        estimator_type=estimator_type, model_type=model_type, weight_fn=weight_fn,
+        weight_params=weight_params, xmax_factor=xmax_factor,
+        fix_nugget=fix_nugget, fix_sill=fix_sill, azimuth=azimuth,
+        tolerance=tolerance, bandwidth=bandwidth, dip=dip, mode=mode,
+        plot=plot, plot_path=plot_path, show_progress=show_progress,
+        balltree_leaf_size=balltree_leaf_size, max_neighbors=max_neighbors,
+        transform=transform, lag_repr=lag_repr, query_chunk_size=query_chunk_size,
+        on_error=on_error, values=values, coordinates=coordinates,
+        vertical_scale=vertical_scale, dip_tolerance=dip_tolerance,
+        horizontal_bandwidth=horizontal_bandwidth,
+        vertical_bandwidth=vertical_bandwidth,
+    )

@@ -127,59 +127,53 @@ def _coerce_coordinates(X, distance_type: str, name: str) -> np.ndarray:
 
 def _build_rotation_matrix(rotation_matrix: dict) -> np.ndarray:
     """
-    Build the planar anisotropy transform used by the cokriging routines.
+    Build a covariance-valid coordinate transform for geometric anisotropy.
 
-    The returned matrix is applied by right multiplication:
+    The transformed coordinate array is ``X @ A``. First project onto the
+    principal axes, then scale each axis by its inverse effective range:
 
-        X_rot = X @ A
+        A = Q @ diag(1/r_major, 1/r_minor[, 1/r_tertiary]).
 
-    for planar coordinate arrays X with shape (n, 2).
-
-    This helper intentionally follows the anisotropy convention used in the
-    reference cokriging example adopted by this module:
-
-        A = diag(1 / a_max, 1 / a_min) @ R(azimuth)
-
-    where R(azimuth) is the planar rotation matrix
-
-        [[ cos(theta),  sin(theta)],
-         [-sin(theta),  cos(theta)]]
-
-    and theta is the azimuth in radians.
-
-    Distances are computed after mapping coordinates into this transformed
-    space, so larger values of a_max or a_min correspond to longer effective
-    correlation ranges along those directions.
+    Azimuth is clockwise from North; dip is positive downward. Unlike the old
+    scale-then-rotate implementation, changing azimuth genuinely changes
+    the anisotropic distance between fixed physical locations.
 
     Parameters
     ----------
     rotation_matrix : dict
-        Dictionary with required keys:
-            - 'azimuth' : float
-                Rotation angle in degrees.
-            - 'a_max' : float
-                Positive scaling associated with the major axis.
-            - 'a_min' : float
-                Positive scaling associated with the minor axis.
+        Either the historical 2D specification with ``azimuth``, ``a_max``
+        and ``a_min``, or a joint ``anisofit`` parameter dictionary with
+        ``spatial_dim``, ordered principal ranges, ``azimuth``, and optional
+        ``dip``/``roll`` (in 3D). Both forms are interpreted as a *distance
+        transform*, not as a model or as a replacement for fitting anisotropy.
 
     Returns
     -------
-    A : (2, 2) ndarray
-        Right-multiplication transform used by _apply_rotation_matrix(...).
+    A : (2, 2) or (3, 3) ndarray
+        Right-multiplication coordinate transform.
 
     Notes
     -----
-    The wording "rotate then scale" can be ambiguous depending on whether one
-    thinks in terms of rotating points or rotating axes. This helper does not
-    attempt to resolve that ambiguity abstractly; it implements the exact
-    matrix convention used by the reference example and expected by the rest of
-    this module.
+    When an LMC structure already carries an anisofit parameter dictionary,
+    its spatial geometry is read automatically unless the caller explicitly
+    supplies an overriding rotation_matrix.
     """
     if not isinstance(rotation_matrix, dict):
         raise ValueError(
             "rotation_matrix must be a dict with keys "
             "{'azimuth', 'a_max', 'a_min'}."
         )
+
+    if 'spatial_dim' in rotation_matrix:
+        from VarioCorreKrigE.anisofit import principal_frame
+        dim = int(rotation_matrix['spatial_dim'])
+        keys = ('r_major', 'r_minor') if dim == 2 else ('r_major', 'r_intermediate', 'r_tertiary')
+        ranges = np.array([rotation_matrix[k] for k in keys], dtype=float)
+        if dim not in (2, 3) or not np.all(np.isfinite(ranges)) or np.any(ranges <= 0):
+            raise ValueError('Invalid principal anisotropy ranges.')
+        Q = principal_frame(rotation_matrix['azimuth'], rotation_matrix.get('dip', 0.0),
+                            rotation_matrix.get('roll', 0.0), dim)
+        return Q @ np.diag(1.0/ranges)
 
     required = ("azimuth", "a_max", "a_min")
     missing = [k for k in required if k not in rotation_matrix]
@@ -200,26 +194,9 @@ def _build_rotation_matrix(rotation_matrix: dict) -> np.ndarray:
     if not np.isfinite(a_min) or a_min <= 0.0:
         raise ValueError("rotation_matrix['a_min'] must be finite and > 0.")
 
-    theta = np.deg2rad(azimuth)
-
-    R = np.array(
-        [
-            [np.cos(theta),  np.sin(theta)],
-            [-np.sin(theta), np.cos(theta)],
-        ],
-        dtype=float,
-    )
-    S = np.array(
-        [
-            [1.0 / a_max, 0.0],
-            [0.0, 1.0 / a_min],
-        ],
-        dtype=float,
-    )
-
-    # Match the established anisotropy convention:
-    # X_rot = X @ A, with A = S @ R.
-    A = np.dot(S, R)
+    from VarioCorreKrigE.anisofit import principal_frame
+    Q = principal_frame(azimuth, spatial_dim=2)
+    A = Q @ np.diag([1.0 / a_max, 1.0 / a_min])
 
     return A
 
@@ -310,20 +287,13 @@ def _apply_rotation_matrix(
         return X
 
     if distance_type not in ("euclidean", "cartesian"):
-        raise ValueError(
-            "rotation_matrix is only supported for planar 2D coordinates with "
-            "distance_type='euclidean' or 'cartesian'. For geographic data, "
-            "first project lon/lat to planar x/y coordinates."
-        )
-
-    X = np.asarray(X, float)
-    if X.ndim != 2 or X.shape[1] != 2:
-        raise ValueError(
-            f"{name} must have shape (n, 2) when using rotation_matrix. "
-            "This option is intended for planar x/y coordinates."
-        )
-
+        raise ValueError('Anisotropy requires projected Cartesian coordinates.')
+    X = np.asarray(X, dtype=float)
     A = _build_rotation_matrix(rotation_matrix)
+    if X.ndim != 2 or X.shape[1] != A.shape[0]:
+        raise ValueError(f'{name} must have shape (n, {A.shape[0]}) for this anisotropy.')
+    if distance_type == 'cartesian' and A.shape[0] != 2:
+        raise ValueError("Use distance_type='euclidean' for 3D Cartesian coordinates.")
     return X @ A
 
 def _compute_cokriging_distance_blocks_rotated(
@@ -1233,6 +1203,43 @@ def _evaluate_direct_unit_shape(
     else:
         raise ValueError("covariance_mode must be 'direct' or 'lmc'.")
 
+def _nested_unit_shape_from_coords(Xa, Xb, nested_model, *, distance_type,
+                                   projection, rotation_matrix, chunk_cols,
+                                   same_coordinates):
+    """Normalize a positive sum of covariance structures to unit variance.
+
+    ``nested_model={'structures': [dict(weight=c, model_family='variogram',
+    model_type='spherical', params={...}), ...]}``.
+    Each weight is a nonnegative *variance contribution* (not a percentage).
+    Each component kernel is normalized by its own marginal variance before
+    weighting. Neither the model nor its weights are changed by normalization.
+    """
+    parts = nested_model['structures']
+    if not isinstance(parts, (list, tuple)) or not parts:
+        raise ValueError('A nested covariance specification needs nonempty structures.')
+    total = 0.0
+    out = None
+    for spec in parts:
+        weight = float(spec.get('weight', spec.get('c0', np.nan)))
+        if not np.isfinite(weight) or weight < 0:
+            raise ValueError('Nested covariance weights must be finite and nonnegative.')
+        if weight == 0:
+            continue
+        if 'structures' in spec:
+            raise ValueError('Nested structures cannot themselves contain structures.')
+        shape = _evaluate_direct_unit_shape_from_coords(
+            Xa, Xb, covariance_mode='direct', component='primary',
+            primary_model=spec, distance_type=distance_type,
+            projection=projection, rotation_matrix=rotation_matrix,
+            chunk_cols=chunk_cols, same_coordinates=same_coordinates,
+        )
+        out = weight * shape if out is None else out + weight * shape
+        total += weight
+    if total == 0:
+        raise ValueError('Nested covariance needs a strictly positive total weight.')
+    return out / total
+
+
 def _evaluate_direct_unit_shape_from_coords(
     Xa: np.ndarray,
     Xb: np.ndarray,
@@ -1261,6 +1268,12 @@ def _evaluate_direct_unit_shape_from_coords(
         Which direct covariance shape to evaluate.
     primary_model, secondary_model : dict or None
         Direct covariance specifications used when covariance_mode='direct'.
+        Either may also be a positive nested covariance specified as
+        {'structures': [dict(weight=..., model_family=...,
+                              model_type=..., params=...), ...]}.
+        Each weight is a nonnegative variance contribution. Components are
+        normalized to unit variance before summation, and the final sum is
+        divided by its total weight. No new Markov-model function is needed.
     structures : sequence of dict or None
         LMC structures used when covariance_mode='lmc'.
     distance_type : {'geographic', 'euclidean', 'cartesian', 'angular'}
@@ -1317,6 +1330,29 @@ def _evaluate_direct_unit_shape_from_coords(
         return D
 
     if covariance_mode == "direct":
+        model_spec = primary_model if component == 'primary' else secondary_model
+        if isinstance(model_spec, dict) and 'structures' in model_spec:
+            return _nested_unit_shape_from_coords(
+                Xa, Xb, model_spec, distance_type=distance_type,
+                projection=projection, rotation_matrix=rotation_matrix,
+                chunk_cols=chunk_cols, same_coordinates=same_coordinates)
+        if isinstance(model_spec, dict) and isinstance(model_spec.get('params'), dict) \
+                and 'spatial_dim' in model_spec['params']:
+            if rotation_matrix is not None:
+                raise ValueError('Specify anisotropy in params OR rotation_matrix, not both.')
+            if distance_type not in ('euclidean', 'cartesian'):
+                raise ValueError('Anisotropic Markov covariance needs projected Cartesian coordinates.')
+            from VarioCorreKrigE.anisofit import covariance as aniso_covariance
+            pp = model_spec['params']
+            variance = float(pp['c0']) + float(pp.get('b', 0.0))
+            if not np.isfinite(variance) or variance <= 0:
+                raise ValueError('Anisotropic covariance needs positive total variance.')
+            offsets = Xa[:, None, :] - Xb[None, :, :]
+            # No identity nugget is shared between distinct conditioning records
+            # or independent targets. Self covariance is set on the diagonal
+            # when the conditioning system is assembled.
+            return aniso_covariance(offsets, pp, model_spec['model_type'],
+                                     same_observation=False) / variance
         Xa_use = _apply_rotation_matrix(
             Xa,
             rotation_matrix=rotation_matrix,
@@ -1365,6 +1401,9 @@ def _evaluate_direct_unit_shape_from_coords(
 
     idx = 0 if component == "primary" else 1
     rot_list = _resolve_lmc_rotation_matrices(rotation_matrix, len(structures))
+    if rotation_matrix is None:
+        rot_list = [s.get('params') if isinstance(s.get('params'), dict)
+                    and 'spatial_dim' in s['params'] else None for s in structures]
 
     C = np.zeros((Xa.shape[0], Xb.shape[0]), dtype=float)
     sigma2 = 0.0
@@ -1692,6 +1731,9 @@ def _solve_sck_from_factor(
 def _solve_ordinary_cokriging_from_factor(
     cf,
     k0: np.ndarray,
+    *,
+    n_primary=None,
+    mean_constraints='common',
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     Solve the single-constraint ordinary cokriging system from a precomputed
@@ -1705,23 +1747,23 @@ def _solve_ordinary_cokriging_from_factor(
         raise ValueError("k0 must be a 1D or 2D array.")
 
     n = k0.shape[0]
-    ones = np.ones(n, dtype=float)
+    # The same mean-design matrices are used by CMVNS, CBK and ordinary
+    # cokriging. This eliminates separate hand-coded constraint conventions.
+    from VarioCorreKrigE.krig_utils import gaussian_mean_design
+    if n_primary is None:
+        if mean_constraints != 'common':
+            raise ValueError('n_primary is required for non-common constraints.')
+        n_primary = n
+    F, Ft = gaussian_mean_design(int(n_primary),n-int(n_primary),k0.shape[1],
+                                 constraints=mean_constraints)
+    q = Ft[0, :]
 
-    Ki1 = cho_solve(cf, ones, check_finite=False)       # (n,)
-    denom = float(ones @ Ki1)
-
-    if (not np.isfinite(denom)) or (denom <= 0.0):
-        raise np.linalg.LinAlgError(
-            "Ordinary cokriging constraint system is singular or ill-conditioned "
-            "because 1^T K^{-1} 1 is not finite and positive."
-        )
-
-    Kik0 = cho_solve(cf, k0, check_finite=False)        # (n, m)
-    mu = ((ones @ Kik0) - 1.0) / denom                  # (m,)
-
-    Wt = Kik0 - Ki1[:, None] * mu[None, :]
-    return Wt, np.asarray(mu, float).ravel()
-
+    KiF = cho_solve(cf, F, check_finite=False)
+    Kik0 = cho_solve(cf, k0, check_finite=False)
+    H = F.T @ KiF
+    lam = np.linalg.solve(H, F.T @ Kik0 - q[:, None])
+    Wt = Kik0 - KiF @ lam
+    return Wt, q @ lam
 
 def _solve_sck_system(
     K: np.ndarray,
@@ -1755,6 +1797,8 @@ def _solve_ordinary_cokriging_system(
     k0: np.ndarray,
     *,
     check_positive_definite: bool = True,
+    n_primary=None,
+    mean_constraints='common',
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     Backward-compatible wrapper: factor then solve.
@@ -1774,7 +1818,8 @@ def _solve_ordinary_cokriging_system(
         K,
         check_positive_definite=check_positive_definite,
     )
-    return _solve_ordinary_cokriging_from_factor(cf, k0)
+    return _solve_ordinary_cokriging_from_factor(
+        cf, k0, n_primary=n_primary, mean_constraints=mean_constraints)
 
 
 def _run_ordinary_cokriging_core(
@@ -1798,9 +1843,14 @@ def _run_ordinary_cokriging_core(
     check_positive_definite: bool,
     return_weights: bool,
     show_progress: bool = True,
+    lmc_neighborhood=None,
+    mean_constraints="common",
+    primary_error_var=None,
+    secondary_error_var=None,
+    obs_error_cov=None,
 ):
     """
-    Run the global or local single-constraint ordinary cokriging solve.
+    Run common-mean or separate-mean ordinary cokriging solves.
 
     Notes
     -----
@@ -1813,13 +1863,21 @@ def _run_ordinary_cokriging_core(
     processed in batches through repeated right-hand-side solves. Otherwise the
     full K / k0 system is assembled and solved in one step.
 
-    In local mode, neighbor selection is performed on the original cleaned
-    coordinates. Any anisotropy transform is applied later during covariance
+    In local LMC mode, neighbour selection uses modeled same-variable covariance
+    across the nested structures. Any anisotropy transform is applied later during covariance
     evaluation only.
     """
     nz = z.size
     ny = y.size
     m = XT.shape[0]
+
+    vz = _cokriging_error_variances(primary_error_var, nz, scale=1.0,
+                                   name='primary_error_var')
+    vy = _cokriging_error_variances(secondary_error_var, ny, scale=1.0,
+                                   name='secondary_error_var')
+
+    from VarioCorreKrigE.krig_utils import _gaussian_error_covariance
+    extra_error = _gaussian_error_covariance(None,nz+ny,error_cov=obs_error_cov)
 
     use_local_z = (max_neighbors_primary is not None) and (int(max_neighbors_primary) < nz)
     use_local_y = (max_neighbors_secondary is not None) and (int(max_neighbors_secondary) < ny)
@@ -1828,10 +1886,13 @@ def _run_ordinary_cokriging_core(
     if not use_local:
         if assemble_conditioning_fn is None or assemble_rhs_fn is None:
             K, k0, sigma2_primary = assemble_system_fn(Xz, Xy, XT)
+            _add_cokriging_errors(K, vz, vy)
+            K += extra_error
             Wt, mu = _solve_ordinary_cokriging_system(
                 K,
                 k0,
                 check_positive_definite=check_positive_definite,
+                n_primary=nz, mean_constraints=mean_constraints,
             )
 
             W = Wt.T
@@ -1856,6 +1917,8 @@ def _run_ordinary_cokriging_core(
             return est, var
 
         K, sigma2_primary = assemble_conditioning_fn(Xz, Xy)
+        _add_cokriging_errors(K, vz, vy)
+        K += extra_error
         cf = _factor_cokriging_matrix(
             K,
             check_positive_definite=check_positive_definite,
@@ -1884,7 +1947,8 @@ def _run_ordinary_cokriging_core(
             j1 = min(j0 + batch_size, m)
 
             k0 = assemble_rhs_fn(Xz, Xy, XT[j0:j1])
-            Wt, mu = _solve_ordinary_cokriging_from_factor(cf, k0)
+            Wt, mu = _solve_ordinary_cokriging_from_factor(
+                cf, k0, n_primary=nz, mean_constraints=mean_constraints)
             W = Wt.T
 
             wz_b = W[:, :nz]
@@ -1911,25 +1975,28 @@ def _run_ordinary_cokriging_core(
             return est, var, wz, wy
         return est, var
 
-    if use_local_z:
-        nn_z = query_nearest_neighbors_balltree(
-            Xz, XT,
-            distance_type=distance_type,
-            max_neighbors=max_neighbors_primary,
-            balltree_leaf_size=balltree_leaf_size,
-        )
+    if lmc_neighborhood is not None:
+        nn_z = (lmc_neighborhood(Xz, XT, 0, max_neighbors_primary)
+                if use_local_z else [np.arange(nz)] * m)
+        nn_y = (lmc_neighborhood(Xy, XT, 1, max_neighbors_secondary)
+                if use_local_y else [np.arange(ny)] * m)
     else:
-        nn_z = [np.arange(nz)] * m
-
-    if use_local_y:
-        nn_y = query_nearest_neighbors_balltree(
-            Xy, XT,
-            distance_type=distance_type,
-            max_neighbors=max_neighbors_secondary,
-            balltree_leaf_size=balltree_leaf_size,
-        )
-    else:
-        nn_y = [np.arange(ny)] * m
+        if use_local_z:
+            nn_z = query_nearest_neighbors_balltree(
+                Xz, XT, distance_type=distance_type,
+                max_neighbors=max_neighbors_primary,
+                balltree_leaf_size=balltree_leaf_size,
+            )
+        else:
+            nn_z = [np.arange(nz)] * m
+        if use_local_y:
+            nn_y = query_nearest_neighbors_balltree(
+                Xy, XT, distance_type=distance_type,
+                max_neighbors=max_neighbors_secondary,
+                balltree_leaf_size=balltree_leaf_size,
+            )
+        else:
+            nn_y = [np.arange(ny)] * m
 
     est = np.empty(m, dtype=float)
     var = np.empty(m, dtype=float)
@@ -1961,10 +2028,12 @@ def _run_ordinary_cokriging_core(
         XT_j = XT[j:j+1]
 
         K, k0, sigma2_primary = assemble_system_fn(Xz_loc, Xy_loc, XT_j)
+        _add_cokriging_errors(K, vz[idx_z], vy[idx_y])
+        local_pos = np.r_[idx_z, nz + idx_y]
+        K += extra_error[np.ix_(local_pos, local_pos)]
         Wt, mu = _solve_ordinary_cokriging_system(
-            K,
-            k0,
-            check_positive_definite=check_positive_definite,
+            K, k0, check_positive_definite=check_positive_definite,
+            n_primary=idx_z.size, mean_constraints=mean_constraints,
         )
 
         w = Wt[:, 0]
@@ -2069,10 +2138,11 @@ def make_lmc_structure_spec(
     In the LMC, the scalar kernel defines only the shared isotropic shape.
     The amplitude and cross-coupling are carried by B.
 
-    Per-structure anisotropy for cokriging is supplied separately through the
-    top-level simple_cokriging(..., rotation_matrix=...) or
-    ordinary_cokriging(..., rotation_matrix=...) argument in LMC mode. It is
-    not stored directly inside the structure specification.
+    A structure may carry an ``anisofit`` parameter dictionary containing
+    ``spatial_dim`` and principal ranges directly in ``params``. These are
+    applied automatically in LMC covariance assembly. The earlier
+    ``rotation_matrix`` argument remains available for explicit anisotropy;
+    when both are supplied, the explicit rotation takes precedence.
     """
     B = _validate_lmc_coregionalization_matrix(B)
 
@@ -2116,6 +2186,7 @@ def _unit_structure_covariance_from_distances(
     structure: dict,
     *,
     zero_tol: float = 1e-12,
+    distinct_observations: bool = False,
 ) -> np.ndarray:
     """
     Evaluate the unit-shape covariance/correlation curve for one LMC structure.
@@ -2127,12 +2198,20 @@ def _unit_structure_covariance_from_distances(
     structure : dict
         LMC structure specification.
     zero_tol : float, default 1e-12
-        Tolerance used to identify zero lag for nugget structures.
+        Tolerance used to identify zero lag for explicit nugget structures.
+    distinct_observations : bool, default False
+        For a correlation model with alpha < 1, use its positive-lag
+        structured limit at exactly zero separation between distinct
+        observations. The independent nugget belongs on observation
+        self-covariance diagonals, not to distinct colocated records or
+        a separate target. Explicit multivariate nugget structures are
+        handled independently through their coregionalization matrices.
 
     Returns
     -------
     R : ndarray
-        Unit-shape covariance/correlation with zero-lag value equal to 1.
+        Unit-shape covariance/correlation. For distinct observations, the
+        value at zero separation is alpha when a correlation nugget is present.
     """
     D = np.asarray(D, float)
 
@@ -2167,7 +2246,19 @@ def _unit_structure_covariance_from_distances(
             "before coregionalization scaling."
         )
 
-    return C / float(sigma2_used)
+    R = C / float(sigma2_used)
+    if distinct_observations and family == "correlation":
+        # _apply_alpha() sets rho(0)=1 for self-correlation. In an
+        # off-diagonal or observation-to-target covariance block, two
+        # distinct observations at the same coordinates share only the
+        # structured component alpha; their nuggets are independent.
+        theta_eff, _ = _resolve_correlation_theta_and_sigma(
+            model_type, theta=theta, params=params, sigma2=sigma2,
+        )
+        alpha = float(theta_eff[-1])
+        if alpha < 1.0:
+            R = np.where(D == 0.0, alpha, R)
+    return R
 
 def _assemble_lmc_sck_conditioning_matrix(
     primary_coords: np.ndarray,
@@ -2195,6 +2286,9 @@ def _assemble_lmc_sck_conditioning_matrix(
         raise ValueError("At least one LMC structure must be supplied.")
 
     rot_list = _resolve_lmc_rotation_matrices(rotation_matrix, len(structures))
+    if rotation_matrix is None:
+        rot_list = [s.get('params') if isinstance(s.get('params'), dict)
+                    and 'spatial_dim' in s['params'] else None for s in structures]
 
     nz = Xz.shape[0]
     ny = Xy.shape[0]
@@ -2234,7 +2328,11 @@ def _assemble_lmc_sck_conditioning_matrix(
             projection=projection,
             chunk_cols=chunk_cols,
         )
-        Rzz = _unit_structure_covariance_from_distances(Dzz, s_eval)
+        Rzz = _unit_structure_covariance_from_distances(Dzz, s_eval, distinct_observations=True)
+        if s['model_family'] == 'nugget':
+            # Microscale nugget is independent across different observations,
+            # even when two records have identical spatial coordinates.
+            Rzz = np.eye(nz, dtype=float)
         Kzz += B[0, 0] * Rzz
         del Dzz, Rzz
 
@@ -2244,7 +2342,9 @@ def _assemble_lmc_sck_conditioning_matrix(
             projection=projection,
             chunk_cols=chunk_cols,
         )
-        Ryy = _unit_structure_covariance_from_distances(Dyy, s_eval)
+        Ryy = _unit_structure_covariance_from_distances(Dyy, s_eval, distinct_observations=True)
+        if s['model_family'] == 'nugget':
+            Ryy = np.eye(ny, dtype=float)
         Kyy += B[1, 1] * Ryy
         del Dyy, Ryy
 
@@ -2254,7 +2354,7 @@ def _assemble_lmc_sck_conditioning_matrix(
             projection=projection,
             chunk_cols=chunk_cols,
         )
-        Rzy = _unit_structure_covariance_from_distances(Dzy, s_eval)
+        Rzy = _unit_structure_covariance_from_distances(Dzy, s_eval, distinct_observations=True)
         Kzy += B[0, 1] * Rzy
         del Dzy, Rzy
 
@@ -2298,6 +2398,9 @@ def _assemble_lmc_sck_rhs(
         raise ValueError("At least one LMC structure must be supplied.")
 
     rot_list = _resolve_lmc_rotation_matrices(rotation_matrix, len(structures))
+    if rotation_matrix is None:
+        rot_list = [s.get('params') if isinstance(s.get('params'), dict)
+                    and 'spatial_dim' in s['params'] else None for s in structures]
 
     nz = Xz.shape[0]
     ny = Xy.shape[0]
@@ -2340,7 +2443,9 @@ def _assemble_lmc_sck_rhs(
             projection=projection,
             chunk_cols=chunk_cols,
         )
-        Rz0 = _unit_structure_covariance_from_distances(Dz0, s_eval)
+        Rz0 = _unit_structure_covariance_from_distances(Dz0, s_eval, distinct_observations=True)
+        if s['model_family'] == 'nugget':
+            Rz0 = np.zeros_like(Dz0, dtype=float)
         kz0 += B[0, 0] * Rz0
         del Dz0, Rz0
 
@@ -2350,7 +2455,7 @@ def _assemble_lmc_sck_rhs(
             projection=projection,
             chunk_cols=chunk_cols,
         )
-        Ry0 = _unit_structure_covariance_from_distances(Dy0, s_eval)
+        Ry0 = _unit_structure_covariance_from_distances(Dy0, s_eval, distinct_observations=True)
         ky0 += B[1, 0] * Ry0
         del Dy0, Ry0
 
@@ -4096,7 +4201,7 @@ def _prepare_simple_cokriging_inputs(
 
     if standardize:
         z, mu_z, sd_z = _standardize_values(z_raw, name="primary")
-        y, _, _ = _standardize_values(y_raw, name="secondary")
+        y, _, sd_y = _standardize_values(y_raw, name="secondary")
         mz = 0.0
         my = 0.0
     else:
@@ -4104,6 +4209,7 @@ def _prepare_simple_cokriging_inputs(
         y = y_raw.copy()
         mu_z = None
         sd_z = 1.0
+        sd_y = 1.0
         mz = _resolve_simple_mean(mean_primary, z, var_name="primary")
         my = _resolve_simple_mean(mean_secondary, y, var_name="secondary")
 
@@ -4118,6 +4224,7 @@ def _prepare_simple_cokriging_inputs(
         "my": my,
         "mu_z": mu_z,
         "sd_z": sd_z,
+        "sd_y": sd_y,
         "standardize": bool(standardize),
     }
 
@@ -4207,7 +4314,12 @@ def _evaluate_mm2_primary_unit_shape_from_coords(
 
     Notes
     -----
-    This helper currently supports only direct-mode covariance specifications.
+    For either secondary_model or residual_model, a single direct covariance
+    specification or a positive nested sum is supported. Nested structures are
+    given by a dict with a ``structures`` list of ``model_family``,
+    ``model_type``, ``params`` and positive ``weight`` components. The weights
+    represent variance contributions and are internally normalized. Markov II
+    remains a valid covariance model if each component kernel is valid.
     """
     if secondary_model is None:
         raise ValueError("MM2 requires secondary_model.")
@@ -4216,40 +4328,26 @@ def _evaluate_mm2_primary_unit_shape_from_coords(
             "MM2 requires residual_model, i.e. the model for rho_r(h)."
         )
 
-    # rho_y(h)
-    Ry = _evaluate_direct_unit_shape_from_coords(
-        Xa,
-        Xb,
-        covariance_mode="direct",
-        component="secondary",
-        primary_model=None,
-        secondary_model=secondary_model,
-        structures=None,
-        distance_type=distance_type,
-        projection=projection,
-        rotation_matrix=rotation_matrix,
-        chunk_cols=chunk_cols,
-        same_coordinates=same_coordinates,
-    )
+    # Positive nested covariance models are allowed for either MM2 component.
+    def shape(spec, component):
+        if isinstance(spec, dict) and 'structures' in spec:
+            return _nested_unit_shape_from_coords(
+                Xa, Xb, spec, distance_type=distance_type,
+                projection=projection, rotation_matrix=rotation_matrix,
+                chunk_cols=chunk_cols, same_coordinates=same_coordinates)
+        return _evaluate_direct_unit_shape_from_coords(
+            Xa, Xb, covariance_mode='direct', component=component,
+            primary_model=spec if component == 'primary' else None,
+            secondary_model=spec if component == 'secondary' else None,
+            distance_type=distance_type, projection=projection,
+            rotation_matrix=rotation_matrix, chunk_cols=chunk_cols,
+            same_coordinates=same_coordinates)
 
-    # rho_r(h) passed through the 'primary' slot of the low-level helper
-    Rr = _evaluate_direct_unit_shape_from_coords(
-        Xa,
-        Xb,
-        covariance_mode="direct",
-        component="primary",
-        primary_model=residual_model,
-        secondary_model=None,
-        structures=None,
-        distance_type=distance_type,
-        projection=projection,
-        rotation_matrix=rotation_matrix,
-        chunk_cols=chunk_cols,
-        same_coordinates=same_coordinates,
-    )
-
+    Ry = shape(secondary_model, 'secondary')
+    Rr = shape(residual_model, 'primary')
     w = float(rho0) ** 2
     return w * Ry + (1.0 - w) * Rr
+
 
 def _assemble_scck_system(
     primary_coords: np.ndarray,
@@ -4624,7 +4722,8 @@ def _assemble_icck_system_one_target(
             chunk_cols=chunk_cols,
             same_coordinates=False,
         )[:, 0]
-        rzy0 = rho0 * ry0
+        # Primary-to-target secondary covariance uses primary sample coordinates.
+        rzy0 = rho0 * rz0
 
     elif markov_model == "mm2":
         if secondary_model is None:
@@ -5115,7 +5214,9 @@ def _assemble_icck_target_blocks(
             chunk_cols=chunk_cols,
             same_coordinates=False,
         )
-        rzy0 = float(rho0) * ry0
+        # Primary-to-collocated-secondary cross covariance belongs to Xz,
+        # not Xy. These arrays may have different observation counts.
+        rzy0 = float(rho0) * rz0
 
     elif markov_model == "mm2":
         if secondary_model is None:
@@ -5202,7 +5303,7 @@ def _solve_batched_collocated_simple_from_factor(
     Ab = cho_solve(cf, b0, check_finite=False)
     Ac = cho_solve(cf, c0, check_finite=False)
 
-    schur = float(tail_diag) - np.einsum("ij,ij->j", c0, Ac)
+    schur = np.asarray(tail_diag, dtype=float) - np.einsum("ij,ij->j", c0, Ac)
     if np.any(~np.isfinite(schur)) or np.any(schur <= 0.0):
         raise np.linalg.LinAlgError(
             "Collocated cokriging Schur complement is not finite and positive."
@@ -5260,7 +5361,7 @@ def _solve_batched_collocated_ordinary_from_factor(
 
     M11 = 1.0 - alpha
     M12 = -beta
-    M21 = float(tail_diag) - delta
+    M21 = np.asarray(tail_diag, dtype=float) - delta
     M22 = 1.0 - eps
 
     rhs1 = 1.0 - tau
@@ -5281,6 +5382,70 @@ def _solve_batched_collocated_ordinary_from_factor(
         np.asarray(w_tail, float).ravel(),
         np.asarray(mu, float).ravel(),
     )
+
+def _lmc_nearest_by_covariance(coords, targets, structures, component,
+                               max_neighbors, rotation_matrix=None, chunk_targets=64):
+    """Rank LMC neighbours by modeled same-variable covariance, not Euclidean lag.
+
+    For nested structures with distinct principal axes, no single ellipsoidal
+    distance gives the correct covariance ranking. This helper evaluates their
+    summed covariance contributions in target chunks without storing a dense
+    observation-by-target array. It is used for local simple/ordinary cokriging.
+    """
+    X = np.asarray(coords, float)
+    T = np.asarray(targets, float)
+    n, m = len(X), len(T)
+    k = min(int(max_neighbors), n)
+    out = np.empty((m, k), dtype=np.int64)
+    rot_list = _resolve_lmc_rotation_matrices(rotation_matrix, len(structures))
+    if rotation_matrix is None:
+        rot_list = [v.get('params') if isinstance(v.get('params'), dict)
+                    and 'spatial_dim' in v['params'] else None for v in structures]
+    cached = []
+    for struct, rot in zip(structures, rot_list):
+        B = _validate_lmc_coregionalization_matrix(struct['B'])
+        amplitude = B[component, component]
+        if amplitude <= 0 or struct['model_family'] == 'nugget':
+            continue
+        shape = _make_rotated_lmc_structure_eval_spec(struct, rotation_matrix=rot)
+        Xuse = _apply_rotation_matrix(X, rotation_matrix=rot,
+                    distance_type='euclidean', name='coords')
+        Tuse = _apply_rotation_matrix(T, rotation_matrix=rot,
+                    distance_type='euclidean', name='targets')
+        cached.append((amplitude, shape, Xuse, Tuse))
+    if not cached:
+        return query_nearest_neighbors_balltree(X, T, distance_type='euclidean',
+                                               max_neighbors=k)
+    for start in range(0, m, chunk_targets):
+        end = min(m, start + chunk_targets)
+        score = np.zeros((n, end-start), dtype=float)
+        for amp, shape, Xuse, Tuse in cached:
+            D = np.linalg.norm(Xuse[:, None, :] - Tuse[None, start:end, :], axis=-1)
+            score += amp * _unit_structure_covariance_from_distances(D, shape)
+        for j in range(end-start):
+            # Stable ordering across equal correlations.
+            out[start+j] = np.argsort(-score[:, j], kind='stable')[:k]
+    return out
+
+
+def _cokriging_error_variances(error_var, n, *, scale, name):
+    """Independent observation-error variances on the model's working scale.
+
+    ``error_var`` is a variance, not standard deviation, supplied on the
+    original data scale. If the working values are standardized, divide the
+    variances by their own variable's squared sample standard deviation.
+    """
+    from VarioCorreKrigE.krig_utils import _observation_error_variances
+    return _observation_error_variances(error_var, n, name=name) / float(scale)**2
+
+
+def _add_cokriging_errors(K, vz, vy):
+    """Add measurement uncertainty on self-covariance terms only."""
+    if len(vz) + len(vy) != K.shape[0]:
+        raise ValueError('Cokriging error arrays and conditioning covariance mismatch.')
+    K[np.diag_indices_from(K)] += np.concatenate((vz, vy))
+    return K
+
 
 def _run_simple_cokriging_core(
     *,
@@ -5305,6 +5470,10 @@ def _run_simple_cokriging_core(
     check_positive_definite: bool,
     return_weights: bool,
     show_progress: bool = True,
+    lmc_neighborhood=None,
+    primary_error_var=None,
+    secondary_error_var=None,
+    obs_error_cov=None,
 ):
     """
     Run the global or local two-variable simple cokriging solve.
@@ -5324,13 +5493,21 @@ def _run_simple_cokriging_core(
     Local mode selects primary and secondary neighborhoods independently for
     each target, then assembles and solves a local block system per target.
 
-    Local neighbor selection is performed on the original cleaned coordinates.
-    Any anisotropy transform is applied later during covariance assembly.
-    This matches the example-style workflow more closely.
+    When an LMC covariance model is supplied, local neighbour selection is
+    ranked by the summed same-variable covariance across nested structures.
+    Direct (non-LMC) models retain the original Euclidean/local search.
     """
     nz = z.size
     ny = y.size
     m = XT.shape[0]
+
+    vz = _cokriging_error_variances(primary_error_var, nz, scale=1.0,
+                                   name='primary_error_var')
+    vy = _cokriging_error_variances(secondary_error_var, ny, scale=1.0,
+                                   name='secondary_error_var')
+
+    from VarioCorreKrigE.krig_utils import _gaussian_error_covariance
+    extra_error = _gaussian_error_covariance(None,nz+ny,error_cov=obs_error_cov)
 
     use_local_z = (max_neighbors_primary is not None) and (int(max_neighbors_primary) < nz)
     use_local_y = (max_neighbors_secondary is not None) and (int(max_neighbors_secondary) < ny)
@@ -5339,6 +5516,8 @@ def _run_simple_cokriging_core(
     if not use_local:
         if assemble_conditioning_fn is None or assemble_rhs_fn is None:
             K, k0, sigma2_primary = assemble_system_fn(Xz, Xy, XT)
+            _add_cokriging_errors(K, vz, vy)
+            K += extra_error
             Wt = _solve_sck_system(K, k0, check_positive_definite=check_positive_definite)
 
             W = Wt.T
@@ -5363,6 +5542,8 @@ def _run_simple_cokriging_core(
             return est, var
 
         K, sigma2_primary = assemble_conditioning_fn(Xz, Xy)
+        _add_cokriging_errors(K, vz, vy)
+        K += extra_error
         cf = _factor_cokriging_matrix(
             K,
             check_positive_definite=check_positive_definite,
@@ -5418,25 +5599,28 @@ def _run_simple_cokriging_core(
             return est, var, wz, wy
         return est, var
 
-    if use_local_z:
-        nn_z = query_nearest_neighbors_balltree(
-            Xz, XT,
-            distance_type=distance_type,
-            max_neighbors=max_neighbors_primary,
-            balltree_leaf_size=balltree_leaf_size,
-        )
+    if lmc_neighborhood is not None:
+        nn_z = (lmc_neighborhood(Xz, XT, 0, max_neighbors_primary)
+                if use_local_z else [np.arange(nz)] * m)
+        nn_y = (lmc_neighborhood(Xy, XT, 1, max_neighbors_secondary)
+                if use_local_y else [np.arange(ny)] * m)
     else:
-        nn_z = [np.arange(nz)] * m
-
-    if use_local_y:
-        nn_y = query_nearest_neighbors_balltree(
-            Xy, XT,
-            distance_type=distance_type,
-            max_neighbors=max_neighbors_secondary,
-            balltree_leaf_size=balltree_leaf_size,
-        )
-    else:
-        nn_y = [np.arange(ny)] * m
+        if use_local_z:
+            nn_z = query_nearest_neighbors_balltree(
+                Xz, XT, distance_type=distance_type,
+                max_neighbors=max_neighbors_primary,
+                balltree_leaf_size=balltree_leaf_size,
+            )
+        else:
+            nn_z = [np.arange(nz)] * m
+        if use_local_y:
+            nn_y = query_nearest_neighbors_balltree(
+                Xy, XT, distance_type=distance_type,
+                max_neighbors=max_neighbors_secondary,
+                balltree_leaf_size=balltree_leaf_size,
+            )
+        else:
+            nn_y = [np.arange(ny)] * m
 
     est = np.empty(m, dtype=float)
     var = np.empty(m, dtype=float)
@@ -5471,6 +5655,9 @@ def _run_simple_cokriging_core(
         XT_j = XT[j:j+1]
 
         K, k0, sigma2_primary = assemble_system_fn(Xz_loc, Xy_loc, XT_j)
+        _add_cokriging_errors(K, vz[idx_z], vy[idx_y])
+        local_pos = np.r_[idx_z, nz + idx_y]
+        K += extra_error[np.ix_(local_pos, local_pos)]
         Wt = _solve_sck_system(K, k0, check_positive_definite=check_positive_definite)
 
         w = Wt[:, 0]
@@ -5530,6 +5717,9 @@ def simple_cokriging(
     check_positive_definite: bool = True,
     return_weights: bool = False,
     show_progress: bool = True,
+    primary_error_var=None,
+    secondary_error_var=None,
+    obs_error_cov=None,
 ):
     """
     Two-variable simple cokriging for a primary variable Z and a secondary variable Y.
@@ -5602,6 +5792,18 @@ def simple_cokriging(
         numerically positive definite.
     return_weights : bool, default False
         If True, also return the primary and secondary cokriging weights.
+    obs_error_cov : ndarray or None, default None
+        Optional additional full known covariance of observation errors,
+        ordered primary observations first, then secondary observations.
+        On the original value scale; converted internally if standardize=True.
+        Additive to the independent primary_error_var/secondary_error_var;
+        avoid double-counting the same measurement uncertainties.
+    primary_error_var, secondary_error_var : scalar, array_like or None
+        Additional *independent observation-error variances*, on each variable's
+        original value scale. These are not standard deviations or model nuggets.
+        A scalar applies to all samples, or supply one variance per observation.
+        The variance is converted to the standardized working scale when
+        standardize=True. Latent-target cross-covariances are unchanged.
     show_progress : bool, default True
         If True, show a progress bar in local mode and in global mode when the
         targets are processed in multiple batches.
@@ -5752,6 +5954,34 @@ def simple_cokriging(
     else:
         raise ValueError("covariance_mode must be 'direct' or 'lmc'.")
 
+    lmc_neighborhood = None
+    if covariance_mode == 'lmc' and dt in ('euclidean', 'cartesian'):
+        def lmc_neighborhood(obs, target, component, n_neighbors):
+            return _lmc_nearest_by_covariance(
+                obs, target, structures, component, n_neighbors,
+                rotation_matrix=rotation_matrix,
+            )
+
+    variance_z = _cokriging_error_variances(primary_error_var, prep['z'].size,
+        scale=prep['sd_z'], name='primary_error_var')
+    variance_y = _cokriging_error_variances(secondary_error_var, prep['y'].size,
+        scale=prep['sd_y'], name='secondary_error_var')
+
+    if obs_error_cov is not None:
+        from VarioCorreKrigE.krig_utils import _gaussian_error_covariance
+        n_total = prep['z'].size + prep['y'].size
+        # Validate on the *raw* value scale before transforming to the
+        # standardized common scale used by the LMC covariance.
+        E0 = _gaussian_error_covariance(None,n_total,error_cov=obs_error_cov)
+        if standardize:
+            scale_vec = np.r_[np.full(prep['z'].size, prep['sd_z']),
+                              np.full(prep['y'].size, prep['sd_y'])]
+            obs_error_cov_work = E0 / (scale_vec[:,None]*scale_vec[None,:])
+        else:
+            obs_error_cov_work = E0
+    else:
+        obs_error_cov_work = None
+
     return _run_simple_cokriging_core(
         z=prep["z"],
         y=prep["y"],
@@ -5774,6 +6004,10 @@ def simple_cokriging(
         check_positive_definite=check_positive_definite,
         return_weights=return_weights,
         show_progress=show_progress,
+        lmc_neighborhood=lmc_neighborhood,
+        primary_error_var=variance_z,
+        secondary_error_var=variance_y,
+        obs_error_cov=obs_error_cov_work,
     )
 
 def simple_collocated_cokriging(
@@ -5805,6 +6039,8 @@ def simple_collocated_cokriging(
     check_positive_definite: bool = True,
     return_weights: bool = False,
     show_progress: bool = True,
+    primary_error_var=None,
+    collocated_error_var=None,
 ):
     """
     Simple collocated cokriging (SCCK) with Markov model I or II.
@@ -5841,8 +6077,12 @@ def simple_collocated_cokriging(
         Direct primary covariance/correlation model rho_z(h), required for MM1.
     secondary_model : dict or None
         Direct secondary covariance/correlation model rho_y(h), required for MM2.
+        Also accepts a positive nested covariance dictionary with a
+        'structures' list of single covariance specifications carrying a
+        nonnegative 'weight' (partial variance contribution).
     residual_model : dict or None
         Direct residual covariance/correlation model rho_r(h), required for MM2.
+        May also be a positive nested covariance dictionary.
     secondary_values_for_standardization : array_like or None, default None
         Reference secondary values used to compute the secondary mean/scale that
         places collocated target-side secondary data on the SCCK working scale.
@@ -5891,6 +6131,17 @@ def simple_collocated_cokriging(
     show_progress : bool, default True
         If True, show a progress bar in local mode and in global mode when the
         targets are processed in multiple batches.
+
+    Observation uncertainty
+    -----------------------
+    primary_error_var, collocated_error_var
+        Independent measurement-error variances on each variable's original
+        scale, either scalars or arrays matching the corresponding data vector.
+        For collocated_error_var, supply one variance per target. These enter
+        only the conditioning covariance diagonal, not the target variance.
+        With standardize=True, each is scaled by the corresponding sample
+        standard deviation squared. Model nugget and observation error are
+        different covariance components.
 
     Returns
     -------
@@ -6002,7 +6253,7 @@ def simple_collocated_cokriging(
             else:
                 secondary_values_for_standardization = collocated_secondary_values
 
-    y0, _, _ = _prepare_collocated_secondary_at_targets(
+    y0, _, sd_y_colloc = _prepare_collocated_secondary_at_targets(
         collocated_secondary_values,
         prep["XT"],
         secondary_training_values=secondary_values_for_standardization,
@@ -6025,6 +6276,11 @@ def simple_collocated_cokriging(
 
     nz = z.size
     m = XT.shape[0]
+
+    error_z = _cokriging_error_variances(primary_error_var, nz,
+        scale=sd_z, name='primary_error_var')
+    error_0 = _cokriging_error_variances(collocated_error_var, m,
+        scale=sd_y_colloc, name='collocated_error_var')
 
     use_local = (max_neighbors_primary is not None) and (int(max_neighbors_primary) < nz)
 
@@ -6055,6 +6311,7 @@ def simple_collocated_cokriging(
             chunk_cols=chunk_cols,
             jitter=jitter,
         )
+        A[np.diag_indices_from(A)] += error_z 
         cf = _factor_cokriging_matrix(
             A,
             check_positive_definite=check_positive_definite,
@@ -6072,7 +6329,7 @@ def simple_collocated_cokriging(
         if show_progress and batch_size < m:
             batch_iter = tqdm(batch_iter, desc="Processing SCCK batches")
 
-        tail_diag = 1.0 + jitter
+        tail_diag = 1.0 + jitter + error_0
 
         for j0 in batch_iter:
             j1 = min(j0 + batch_size, m)
@@ -6096,7 +6353,7 @@ def simple_collocated_cokriging(
                 rz0_b,
                 cy0_b,
                 rhs_tail=rho0,
-                tail_diag=tail_diag,
+                tail_diag=tail_diag[j0:j1],
             )
             wz_b = wz_t.T
 
@@ -6148,6 +6405,8 @@ def simple_collocated_cokriging(
             chunk_cols=chunk_cols,
             jitter=jitter,
         )
+        K[np.diag_indices_from(K)] += np.r_[error_z[idx_z], error_0[j]]
+
 
         w = _solve_sck_system(
             K,
@@ -6208,6 +6467,9 @@ def intrinsic_collocated_cokriging(
     check_positive_definite: bool = True,
     return_weights: bool = False,
     show_progress: bool = True,
+    primary_error_var=None,
+    secondary_error_var=None,
+    collocated_error_var=None,
 ):
     """
     Intrinsic collocated cokriging (ICCK) with Markov model I or II.
@@ -6252,8 +6514,12 @@ def intrinsic_collocated_cokriging(
         intrinsic Markov I closure.
     secondary_model : dict or None
         Direct secondary covariance/correlation model rho_y(h), required for MM2.
+        Also accepts a positive nested covariance dictionary with a
+        'structures' list of single covariance specifications carrying a
+        nonnegative 'weight' (partial variance contribution).
     residual_model : dict or None
         Direct residual covariance/correlation model rho_r(h), required for MM2.
+        May also be a positive nested covariance dictionary.
     secondary_values_for_standardization : array_like or None, default None
         Reference secondary values defining the secondary location/scale used by
         ICCK.
@@ -6304,6 +6570,17 @@ def intrinsic_collocated_cokriging(
     show_progress : bool, default True
         If True, show a progress bar in local mode and in global mode when the
         targets are processed in multiple batches.
+
+    Observation uncertainty
+    -----------------------
+    primary_error_var, secondary_error_var, collocated_error_var
+        Independent measurement-error variances on each variable's original
+        scale, either scalars or arrays matching the corresponding data vector.
+        For collocated_error_var, supply one variance per target. These enter
+        only the conditioning covariance diagonal, not the target variance.
+        With standardize=True, each is scaled by the corresponding sample
+        standard deviation squared. Model nugget and observation error are
+        different covariance components.
 
     Returns
     -------
@@ -6425,7 +6702,7 @@ def intrinsic_collocated_cokriging(
         method=rho0_method,
     )
 
-    y0, _, _ = _prepare_collocated_secondary_at_targets(
+    y0, _, sd_y_colloc = _prepare_collocated_secondary_at_targets(
         collocated_secondary_values,
         prep["XT"],
         secondary_training_values=secondary_values_for_standardization,
@@ -6451,6 +6728,13 @@ def intrinsic_collocated_cokriging(
     nz = z.size
     ny = y.size
     m = XT.shape[0]
+
+    error_z = _cokriging_error_variances(primary_error_var, nz,
+        scale=sd_z, name='primary_error_var')
+    error_y = _cokriging_error_variances(secondary_error_var, ny,
+        scale=sd_y_colloc, name='secondary_error_var')
+    error_0 = _cokriging_error_variances(collocated_error_var, m,
+        scale=sd_y_colloc, name='collocated_error_var')
 
     use_local_z = (max_neighbors_primary is not None) and (int(max_neighbors_primary) < nz)
     use_local_y = (max_neighbors_secondary is not None) and (int(max_neighbors_secondary) < ny)
@@ -6491,6 +6775,7 @@ def intrinsic_collocated_cokriging(
             chunk_cols=chunk_cols,
             jitter=jitter,
         )
+        A[np.diag_indices_from(A)] += np.r_[error_z, error_y] 
         cf = _factor_cokriging_matrix(
             A,
             check_positive_definite=check_positive_definite,
@@ -6508,7 +6793,7 @@ def intrinsic_collocated_cokriging(
         if show_progress and batch_size < m:
             batch_iter = tqdm(batch_iter, desc="Processing ICCK batches")
 
-        tail_diag = 1.0 + jitter
+        tail_diag = 1.0 + jitter + error_0
 
         for j0 in batch_iter:
             j1 = min(j0 + batch_size, m)
@@ -6533,7 +6818,7 @@ def intrinsic_collocated_cokriging(
                 b0,
                 c0,
                 rhs_tail=rho0,
-                tail_diag=tail_diag,
+                tail_diag=tail_diag[j0:j1],
             )
 
             W_b = wtop_t.T
@@ -6610,6 +6895,8 @@ def intrinsic_collocated_cokriging(
             chunk_cols=chunk_cols,
             jitter=jitter,
         )
+        K[np.diag_indices_from(K)] += np.r_[error_z[idx_z], error_y[idx_y], error_0[j]]
+
 
         w = _solve_sck_system(
             K,
@@ -6681,6 +6968,11 @@ def ordinary_cokriging(
     check_positive_definite: bool = True,
     return_weights: bool = False,
     show_progress: bool = True,
+    primary_error_var=None,
+    secondary_error_var=None,
+    obs_error_cov=None,
+    mean_constraints="common",
+    secondary_mean=None,
 ):
     """
     Single-constraint ordinary cokriging (OCK) for a primary variable Z and a
@@ -6755,6 +7047,32 @@ def ordinary_cokriging(
         not numerically positive definite.
     return_weights : bool, default False
         If True, also return the primary and secondary cokriging weights.
+    obs_error_cov : ndarray or None, default None
+        Optional additional full known covariance of observation errors,
+        ordered primary observations first, then secondary observations.
+        On the original value scale; converted internally if standardize=True.
+        Additive to the independent primary_error_var/secondary_error_var;
+        avoid double-counting the same measurement uncertainties.
+    primary_error_var, secondary_error_var : scalar, array_like or None
+        Additional *independent observation-error variances*, on each variable's
+        original value scale. These are not standard deviations or model nuggets.
+        A scalar applies to all samples, or supply one variance per observation.
+        The variance is converted to the standardized working scale when
+        standardize=True. Latent-target cross-covariances are unchanged.
+    mean_constraints : {'common', 'separate', 'primary_unknown'}, default 'common'
+        'common' retains the historical sum of all weights = 1 constraint.
+        'separate' imposes sum(primary weights) = 1 and
+        sum(secondary weights) = 0, allowing independently unknown means.
+        With one collocated secondary datum, this separate constraint would
+        force its weight to zero (not recommended for collocated shortcuts).
+        'primary_unknown' enforces sum(primary weights)=1 while treating the
+        secondary mean as known; this requires ``secondary_mean`` and allows
+        one collocated secondary observation to contribute.
+    secondary_mean : float or None, default None
+        Known secondary mean in original data units, required only with
+        mean_constraints='primary_unknown'. With standardize=True it is
+        translated to the internal standardized scale before conditioning.
+        The default standardized common-mean formulation is unchanged.
     show_progress : bool, default True
         If True, show a progress bar in local mode and in global mode when the
         targets are processed in multiple batches.
@@ -6803,6 +7121,20 @@ def ordinary_cokriging(
         mean_primary="sample",
         mean_secondary="sample",
     )
+
+    if mean_constraints == 'primary_unknown':
+        if secondary_mean is None or not np.isfinite(secondary_mean):
+            raise ValueError("mean_constraints='primary_unknown' requires a finite secondary_mean.")
+        if standardize:
+            # Reconstruct the original secondary sample mean from exactly the
+            # cleaned observations used for standardization.
+            original_y, _ = _clean_values_and_coords(
+                secondary_values, secondary_coords,
+                distance_type=prep["distance_type"], name="secondary")
+            secondary_mean_work = (float(secondary_mean)-float(np.mean(original_y)))/prep['sd_y']
+        else:
+            secondary_mean_work = float(secondary_mean)
+        prep['y'] = prep['y'] - secondary_mean_work
 
     dt = prep["distance_type"]
     covariance_mode = str(covariance_mode).lower().strip()
@@ -6900,6 +7232,34 @@ def ordinary_cokriging(
     else:
         raise ValueError("covariance_mode must be 'direct' or 'lmc'.")
 
+    lmc_neighborhood = None
+    if covariance_mode == 'lmc' and dt in ('euclidean', 'cartesian'):
+        def lmc_neighborhood(obs, target, component, n_neighbors):
+            return _lmc_nearest_by_covariance(
+                obs, target, structures, component, n_neighbors,
+                rotation_matrix=rotation_matrix,
+            )
+
+    variance_z = _cokriging_error_variances(primary_error_var, prep['z'].size,
+        scale=prep['sd_z'], name='primary_error_var')
+    variance_y = _cokriging_error_variances(secondary_error_var, prep['y'].size,
+        scale=prep['sd_y'], name='secondary_error_var')
+
+    if obs_error_cov is not None:
+        from VarioCorreKrigE.krig_utils import _gaussian_error_covariance
+        n_total = prep['z'].size + prep['y'].size
+        # Validate on the *raw* value scale before transforming to the
+        # standardized common scale used by the LMC covariance.
+        E0 = _gaussian_error_covariance(None,n_total,error_cov=obs_error_cov)
+        if standardize:
+            scale_vec = np.r_[np.full(prep['z'].size, prep['sd_z']),
+                              np.full(prep['y'].size, prep['sd_y'])]
+            obs_error_cov_work = E0 / (scale_vec[:,None]*scale_vec[None,:])
+        else:
+            obs_error_cov_work = E0
+    else:
+        obs_error_cov_work = None
+
     return _run_ordinary_cokriging_core(
         z=prep["z"],
         y=prep["y"],
@@ -6920,6 +7280,11 @@ def ordinary_cokriging(
         check_positive_definite=check_positive_definite,
         return_weights=return_weights,
         show_progress=show_progress,
+        lmc_neighborhood=lmc_neighborhood,
+        primary_error_var=variance_z,
+        secondary_error_var=variance_y,
+        obs_error_cov=obs_error_cov_work,
+        mean_constraints=mean_constraints,
     )
 
 
@@ -6950,6 +7315,8 @@ def ordinary_collocated_cokriging(
     check_positive_definite: bool = True,
     return_weights: bool = False,
     show_progress: bool = True,
+    primary_error_var=None,
+    collocated_error_var=None,
 ):
     """
     Single-constraint ordinary collocated cokriging (OCCK) with Markov model I
@@ -6989,8 +7356,12 @@ def ordinary_collocated_cokriging(
         Direct primary covariance/correlation model rho_z(h), required for MM1.
     secondary_model : dict or None
         Direct secondary covariance/correlation model rho_y(h), required for MM2.
+        Also accepts a positive nested covariance dictionary with a
+        'structures' list of single covariance specifications carrying a
+        nonnegative 'weight' (partial variance contribution).
     residual_model : dict or None
         Direct residual covariance/correlation model rho_r(h), required for MM2.
+        May also be a positive nested covariance dictionary.
     secondary_values_for_standardization : array_like or None, default None
         Reference secondary values defining the location/scale used to place the
         collocated target-side secondary data on the OCCK working scale when
@@ -7036,6 +7407,17 @@ def ordinary_collocated_cokriging(
     show_progress : bool, default True
         If True, show a progress bar in local mode and in global mode when the
         targets are processed in multiple batches.
+
+    Observation uncertainty
+    -----------------------
+    primary_error_var, collocated_error_var
+        Independent measurement-error variances on each variable's original
+        scale, either scalars or arrays matching the corresponding data vector.
+        For collocated_error_var, supply one variance per target. These enter
+        only the conditioning covariance diagonal, not the target variance.
+        With standardize=True, each is scaled by the corresponding sample
+        standard deviation squared. Model nugget and observation error are
+        different covariance components.
 
     Returns
     -------
@@ -7133,7 +7515,7 @@ def ordinary_collocated_cokriging(
         if secondary_values_for_standardization is None:
             secondary_values_for_standardization = collocated_secondary_values
 
-    y0, _, _ = _prepare_collocated_secondary_at_targets(
+    y0, _, sd_y_colloc = _prepare_collocated_secondary_at_targets(
         collocated_secondary_values,
         XT,
         secondary_training_values=secondary_values_for_standardization,
@@ -7142,6 +7524,11 @@ def ordinary_collocated_cokriging(
 
     nz = z.size
     m = XT.shape[0]
+
+    error_z = _cokriging_error_variances(primary_error_var, nz,
+        scale=sd_z, name='primary_error_var')
+    error_0 = _cokriging_error_variances(collocated_error_var, m,
+        scale=sd_y_colloc, name='collocated_error_var')
 
     use_local = (max_neighbors_primary is not None) and (int(max_neighbors_primary) < nz)
 
@@ -7172,6 +7559,7 @@ def ordinary_collocated_cokriging(
             chunk_cols=chunk_cols,
             jitter=jitter,
         )
+        A[np.diag_indices_from(A)] += error_z 
         cf = _factor_cokriging_matrix(
             A,
             check_positive_definite=check_positive_definite,
@@ -7189,7 +7577,7 @@ def ordinary_collocated_cokriging(
         if show_progress and batch_size < m:
             batch_iter = tqdm(batch_iter, desc="Processing OCCK batches")
 
-        tail_diag = 1.0 + jitter
+        tail_diag = 1.0 + jitter + error_0
 
         for j0 in batch_iter:
             j1 = min(j0 + batch_size, m)
@@ -7213,7 +7601,7 @@ def ordinary_collocated_cokriging(
                 rz0_b,
                 cy0_b,
                 rhs_tail=rho0,
-                tail_diag=tail_diag,
+                tail_diag=tail_diag[j0:j1],
             )
             wz_b = wz_t.T
 
@@ -7264,6 +7652,8 @@ def ordinary_collocated_cokriging(
             chunk_cols=chunk_cols,
             jitter=jitter,
         )
+        K[np.diag_indices_from(K)] += np.r_[error_z[idx_z], error_0[j]]
+
 
         Wt, mu = _solve_ordinary_cokriging_system(
             K,
@@ -7326,6 +7716,9 @@ def ordinary_intrinsic_collocated_cokriging(
     check_positive_definite: bool = True,
     return_weights: bool = False,
     show_progress: bool = True,
+    primary_error_var=None,
+    secondary_error_var=None,
+    collocated_error_var=None,
 ):
     """
     Single-constraint ordinary intrinsic collocated cokriging (OICCK) with
@@ -7370,8 +7763,12 @@ def ordinary_intrinsic_collocated_cokriging(
         Direct primary covariance/correlation model rho_z(h), required for MM1.
     secondary_model : dict or None
         Direct secondary covariance/correlation model rho_y(h), required for MM2.
+        Also accepts a positive nested covariance dictionary with a
+        'structures' list of single covariance specifications carrying a
+        nonnegative 'weight' (partial variance contribution).
     residual_model : dict or None
         Direct residual covariance/correlation model rho_r(h), required for MM2.
+        May also be a positive nested covariance dictionary.
     secondary_values_for_standardization : array_like or None, default None
         Reference secondary values defining the location/scale used by OICCK.
 
@@ -7417,6 +7814,17 @@ def ordinary_intrinsic_collocated_cokriging(
     show_progress : bool, default True
         If True, show a progress bar in local mode and in global mode when the
         targets are processed in multiple batches.
+
+    Observation uncertainty
+    -----------------------
+    primary_error_var, secondary_error_var, collocated_error_var
+        Independent measurement-error variances on each variable's original
+        scale, either scalars or arrays matching the corresponding data vector.
+        For collocated_error_var, supply one variance per target. These enter
+        only the conditioning covariance diagonal, not the target variance.
+        With standardize=True, each is scaled by the corresponding sample
+        standard deviation squared. Model nugget and observation error are
+        different covariance components.
 
     Returns
     -------
@@ -7521,7 +7929,7 @@ def ordinary_intrinsic_collocated_cokriging(
         method=rho0_method,
     )
 
-    y0, _, _ = _prepare_collocated_secondary_at_targets(
+    y0, _, sd_y_colloc = _prepare_collocated_secondary_at_targets(
         collocated_secondary_values,
         XT,
         secondary_training_values=secondary_values_for_standardization,
@@ -7531,6 +7939,13 @@ def ordinary_intrinsic_collocated_cokriging(
     nz = z.size
     ny = y.size
     m = XT.shape[0]
+
+    error_z = _cokriging_error_variances(primary_error_var, nz,
+        scale=sd_z, name='primary_error_var')
+    error_y = _cokriging_error_variances(secondary_error_var, ny,
+        scale=sd_y_colloc, name='secondary_error_var')
+    error_0 = _cokriging_error_variances(collocated_error_var, m,
+        scale=sd_y_colloc, name='collocated_error_var')
 
     use_local_z = (max_neighbors_primary is not None) and (int(max_neighbors_primary) < nz)
     use_local_y = (max_neighbors_secondary is not None) and (int(max_neighbors_secondary) < ny)
@@ -7571,6 +7986,7 @@ def ordinary_intrinsic_collocated_cokriging(
             chunk_cols=chunk_cols,
             jitter=jitter,
         )
+        A[np.diag_indices_from(A)] += np.r_[error_z, error_y] 
         cf = _factor_cokriging_matrix(
             A,
             check_positive_definite=check_positive_definite,
@@ -7588,7 +8004,7 @@ def ordinary_intrinsic_collocated_cokriging(
         if show_progress and batch_size < m:
             batch_iter = tqdm(batch_iter, desc="Processing OICCK batches")
 
-        tail_diag = 1.0 + jitter
+        tail_diag = 1.0 + jitter + error_0
 
         for j0 in batch_iter:
             j1 = min(j0 + batch_size, m)
@@ -7613,7 +8029,7 @@ def ordinary_intrinsic_collocated_cokriging(
                 b0,
                 c0,
                 rhs_tail=rho0,
-                tail_diag=tail_diag,
+                tail_diag=tail_diag[j0:j1],
             )
 
             W_b = wtop_t.T
@@ -7683,6 +8099,8 @@ def ordinary_intrinsic_collocated_cokriging(
             chunk_cols=chunk_cols,
             jitter=jitter,
         )
+        K[np.diag_indices_from(K)] += np.r_[error_z[idx_z], error_y[idx_y], error_0[j]]
+
 
         Wt, mu = _solve_ordinary_cokriging_system(
             K,
@@ -7796,3 +8214,30 @@ def ICCK_MM2(*args, **kwargs):
     kwargs = dict(kwargs)
     kwargs["markov_model"] = "mm2"
     return intrinsic_collocated_cokriging(*args, **kwargs)
+
+# Stage C estimation delegation; spatial kernels and solvers are unchanged.
+# The single LMC estimator lives in lmcfit, using pair geometry from aniso_utils.
+def fit_lmc_joint(*args, **kwargs):
+    """Joint PSD-constrained, geometry-conditioned 2-variable LMC estimation."""
+    from .lmcfit import fit_lmc_joint as _fit
+    return _fit(*args, **kwargs)
+
+
+def fit_lmc_multivariate(*args, **kwargs):
+    """Joint PSD multivariate LMC fit (estimator supports m>=2 variables).
+
+    Note: current cokriging prediction functions remain 2-variable only.
+    """
+    from .lmcfit import fit_lmc_multivariate as _fit
+    return _fit(*args, **kwargs)
+
+
+def fit_lmc_likelihood(*args, **kwargs):
+    """Fit a PSD nested multivariate LMC by ML, REML or Gaussian pairwise CL.
+
+    See :func:`VarioCorreKrigE.lmcfit.fit_lmc_likelihood` for full options.
+    The returned structures are directly usable by the existing 2-variable
+    simple/ordinary cokriging APIs; m>2 currently supports model fitting only.
+    """
+    from .lmcfit import fit_lmc_likelihood as _fit
+    return _fit(*args, **kwargs)

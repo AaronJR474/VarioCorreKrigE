@@ -81,6 +81,11 @@ def simple_kriging(
     max_neighbors: Optional[int] = None,
     balltree_leaf_size: int = 40,
     return_weights: bool = False,
+    obs_error_var=None,
+    obs_error_cov=None,
+    target_type="new",
+    same_observation_indices=None,
+    future_error_var=None,
 ) -> Union[Tuple[np.ndarray, np.ndarray],
            Tuple[np.ndarray, np.ndarray, np.ndarray]]:
 
@@ -111,9 +116,11 @@ def simple_kriging(
     theta : sequence of float, optional
         Callable-order parameter vector. Used only when `params` is not given.
     params : dict, optional
-        Preferred parameter representation.
-        - Variogram: should contain at least c0 and b, plus model shape parameters.
-        - Correlation: may contain alpha directly, or c0 and b, plus model shape parameters.
+        Existing isotropic parameters, or an ``anisofit`` parameter dictionary
+        with spatial_dim, principal ranges, azimuth and optional dip/roll.
+        Anisotropic coordinates must be projected Cartesian East/North[/Depth],
+        with positive depth downward. Local neighbours are automatically ranked
+        using the fitted anisotropic distance.
     sigma2 : float, optional
         Total variance scale for correlation models. If provided, it overrides the
         total sill implied by `params`; any `alpha` or `c0`/`b` information in
@@ -145,6 +152,26 @@ def simple_kriging(
         If None, all observations are used.
     balltree_leaf_size : int, default 40
         Leaf size passed to BallTree when `max_neighbors` is used.
+    obs_error_var : float, array_like or None, default None
+        Independent measurement-error **variance** for each observed value,
+        either a shared scalar or one value per observation. This is additional
+        to the model nugget and enters only the conditioning covariance diagonal.
+        Prediction variance is for a new spatial field value, excluding any
+        future measurement error. Zero (default) retains the previous behaviour.
+    obs_error_cov : ndarray or None, default None
+        Optional full known observation-error covariance. Adds to the independent
+        ``obs_error_var`` diagonal; do not specify the same uncertainty twice.
+    target_type : {'new', 'same', 'smooth', 'future'}, default 'new'
+        'new' predicts a distinct spatial value (the original nugget convention);
+        'same' predicts the identified original latent observation, enabling
+        exact interpolation when obs_error_var is zero;
+        'smooth' excludes independent process nugget at the target;
+        'future' includes additional new measurement error at the target.
+    same_observation_indices : array_like or None
+        Required for 'same'; one zero-based conditioning observation index per
+        target. Matching coordinates alone do not establish observation identity.
+    future_error_var : scalar or array_like or None
+        New measurement-error variance at targets, only for 'future'.
     return_weights : bool, default False
         If True, also return kriging weights.
 
@@ -173,13 +200,20 @@ def simple_kriging(
     n = z.size
     m = XT.shape[0]
 
+    from VarioCorreKrigE.krig_utils import _build_kriging_matrices
+
+    # Additional independent observation-error variance; never treat it as part
+    # of the spatial nugget or as uncertainty of a kriging target.
+    from VarioCorreKrigE.krig_utils import _observation_error_variances
+    observation_variance = _observation_error_variances(obs_error_var, n)
+
     # ------------------------------------------------------------------
     # Global solve: use all observations for all targets
     # ------------------------------------------------------------------
     use_local = (max_neighbors is not None) and (int(max_neighbors) < n)
 
     if not use_local:
-        C_nn, C_nt, sigma2_used = build_covariance_nn_nt(
+        C_nn, C_nt, target_variance = _build_kriging_matrices(
             X, XT,
             model_family=model_family,
             model_type=model_type,
@@ -190,6 +224,11 @@ def simple_kriging(
             projection=projection,
             jitter=jitter,
             chunk_cols=chunk_cols,
+            obs_error_var=observation_variance,
+            obs_error_cov=obs_error_cov,
+            target_type=target_type,
+            same_observation_indices=same_observation_indices,
+            future_error_var=future_error_var,
         )
 
         if isinstance(mean, (int, float)):
@@ -207,7 +246,7 @@ def simple_kriging(
         sumw = W.sum(axis=1)
 
         est = W @ z + (1.0 - sumw) * mval
-        var = np.clip(sigma2_used - np.einsum("ij,ij->i", W, C_nt.T), 0.0, None)
+        var = np.clip(target_variance - np.einsum("ij,ij->i", W, C_nt.T), 0.0, None)
 
         return (est, var, W) if return_weights else (est, var)
 
@@ -220,6 +259,7 @@ def simple_kriging(
         distance_type=distance_type,
         max_neighbors=max_neighbors,
         balltree_leaf_size=balltree_leaf_size,
+        params=params,
     )
 
     est = np.empty(m, dtype=float)
@@ -232,7 +272,21 @@ def simple_kriging(
         X_loc = X[idx]
         z_loc = z[idx]
 
-        C_nn, C_nt, sigma2_used = build_covariance_nn_nt(
+        if target_type == "same":
+            if same_observation_indices is None:
+                raise ValueError("target_type='same' requires same_observation_indices.")
+            global_id = int(np.asarray(same_observation_indices)[j])
+            matches = np.flatnonzero(idx == global_id)
+            if len(matches) != 1:
+                raise ValueError("Identical target observation is not in its local neighbourhood.")
+            local_identity = matches.astype(int)
+        else:
+            local_identity = None
+        local_error_cov = None if obs_error_cov is None else np.asarray(obs_error_cov)[np.ix_(idx,idx)]
+        local_future_error = (None if future_error_var is None else
+                              _observation_error_variances(future_error_var, m, name="future_error_var")[j])
+
+        C_nn, C_nt, target_variance = _build_kriging_matrices(
             X_loc, XT[j:j+1, :],
             model_family=model_family,
             model_type=model_type,
@@ -243,6 +297,11 @@ def simple_kriging(
             projection=projection,
             jitter=jitter,
             chunk_cols=chunk_cols,
+            obs_error_var=observation_variance[idx],
+            obs_error_cov=local_error_cov,
+            target_type=target_type,
+            same_observation_indices=local_identity,
+            future_error_var=local_future_error,
         )
 
         if isinstance(mean, (int, float)):
@@ -258,7 +317,7 @@ def simple_kriging(
         w = cho_solve(cF, C_nt, check_finite=False).ravel()
 
         est[j] = w @ z_loc + (1.0 - np.sum(w)) * mval
-        var[j] = np.clip(sigma2_used - (w @ C_nt[:, 0]), 0.0, None)
+        var[j] = np.clip(target_variance[0] - (w @ C_nt[:, 0]), 0.0, None)
 
         if return_weights:
             W_full[j, idx] = w
@@ -418,56 +477,15 @@ def simple_kriging_custom_vario(
 
 # Simple Kriging: SGS
 # normal score transform from 0 - 1
-def normal_score_transform(
-    y: np.ndarray, eps: float = 1e-6
-) -> Tuple[np.ndarray, Callable[[np.ndarray], np.ndarray]]:
+def normal_score_transform(y: np.ndarray, eps: float = 1e-6):
+    """Historical Hazen normal-score mapping, retained for SGS compatibility.
+
+    The implementation now lives in :mod:`gauss_transform`. For new analyses,
+    prefer the fitted ``NormalScoreTransform`` (ties, weights, reusable inverse,
+    and explicit tail options). Returns ``(scores, inverse_callable)``.
     """
-    Empirical normal-score (Gaussian anamorphosis) transform with a stable inverse.
-
-    Parameters
-    ----------
-    y : (n,) array_like
-        Raw values to transform.
-    eps : float, default 1e-6
-        Tail clipping for empirical CDF to avoid +/-inf when applying Phi^{-1}.
-
-    Returns
-    -------
-    z : (n,) ndarray
-        Normal-score values z = Phi^{-1}(F_hat(y)).
-    inv : callable
-        Inverse mapping inv(znew) -> yhat using a monotone piecewise-linear map.
-
-    Notes
-    -----
-    - We build an empirical CDF from sorted y and map probs p in (eps, 1-eps) to z via
-      z = Phi^{-1}(p). The inverse uses linear interpolation on (z_sorted <-> y_sorted).
-    - If y contains duplicates, the transform remains monotone and invertible (ties
-      yield flat steps, handled by interpolation).
-    """
-    y = np.asarray(y, float).ravel()
-    if y.size == 0:
-        raise ValueError("normal_score_transform: empty input")
-
-    # sort and empirical CDF
-    ys = np.sort(y)
-    # positions i=1..n -> probs via (i-0.5)/n (Hazen), clipped
-    n = ys.size
-    p = (np.arange(1, n + 1) - 0.5) / n
-    p = np.clip(p, eps, 1.0 - eps)
-
-    # map to z via inverse normal CDF
-    zs = norm.ppf(p)
-
-    # forward: y -> z (interpolate on ys->zs)
-    z = np.interp(y, ys, zs)
-
-    # inverse: z -> y (interpolate on zs->ys)
-    def inv(znew: np.ndarray) -> np.ndarray:
-        znew = np.asarray(znew, float)
-        return np.interp(znew, zs, ys)
-
-    return z, inv
+    from VarioCorreKrigE.gauss_transform import legacy_normal_score_transform
+    return legacy_normal_score_transform(y, method="hazen", eps=eps)
 
 # Simple Kriging: Sequential Gaussian Simulation
 def sgs_simple_kriging(
@@ -490,6 +508,9 @@ def sgs_simple_kriging(
     progress: bool = True,
     max_neighbors: Optional[int] = None,
     balltree_leaf_size: int = 40,
+    obs_error_var=None,
+    obs_error_cov=None,
+    gaussian_transform=None,
 ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
     """
     Sequential Gaussian Simulation (SGS) using simple kriging as the local solver.
@@ -529,6 +550,14 @@ def sgs_simple_kriging(
         Diagonal stabilization factor used in local kriging solves.
     chunk_cols : int or None, default None
         Optional chunk size passed to local distance construction.
+    obs_error_cov : ndarray or None, default None
+        Optional full known error covariance among the original conditioning
+        observations. The errors of newly simulated nodes are exactly zero.
+        Additive to obs_error_var, so do not count the same errors twice.
+    gaussian_transform : fitted NormalScoreTransform or None
+        Optional fitted reusable mapping when transform='ns'. If omitted, the
+        historical SGS normal-score mapping is retained for compatibility.
+        A covariance fitted on the Gaussian-score scale is still required.
     progress : bool, default True
         Show tqdm progress bars.
     max_neighbors : int or None, default None
@@ -537,6 +566,21 @@ def sgs_simple_kriging(
         BallTree for all supported distance types.
     balltree_leaf_size : int, default 40
         Leaf size passed to BallTree when `max_neighbors` is used.
+    obs_error_var : scalar, array_like or None, default None
+        Nonnegative independent measurement-error variances at the original
+        conditioning observations; scalar or length n. Not standard deviations.
+        New simulated nodes are conditioned exactly on their sampled values,
+        with zero additional measurement-error variance. When errors are positive,
+        transform='none' is required so that the Gaussian error model is valid.
+
+    Notes
+    -----
+    Measurement uncertainties are independent additive Gaussian errors on the
+    original conditioning values. Simulated nodes are latent values and receive
+    zero observation-error variance. With a fixed mean, Gaussian data and full
+    neighbourhoods, sequential simulation samples the exact joint conditional
+    Gaussian distribution (up to numerical precision). A re-estimated mean or
+    restricted local neighbourhood defines an approximate procedure.
 
     Returns
     -------
@@ -555,9 +599,24 @@ def sgs_simple_kriging(
     n, d = X.shape
     m = T.shape[0]
 
+    from VarioCorreKrigE.krig_utils import _observation_error_variances
+    initial_error = _observation_error_variances(obs_error_var, n)
+    if transform == "ns" and obs_error_cov is not None and np.any(np.asarray(obs_error_cov) != 0):
+        raise ValueError("Correlated original-scale measurement errors cannot be "
+                         "automatically mapped through a nonlinear normal-score transform.")
+    if transform == "ns" and np.any(initial_error > 0):
+        raise ValueError("obs_error_var with transform='ns' is not supported: "
+                         "a nonlinear normal-score transform does not preserve Gaussian "
+                         "measurement-error variances. Use transform='none' and data "
+                         "already expressed on the Gaussian working scale.")
+
     # normal-score transform (if requested)
     if transform == "ns":
-        v_ns, inv_ns = normal_score_transform(v)
+        if gaussian_transform is None:
+            v_ns, inv_ns = normal_score_transform(v)
+        else:
+            v_ns = np.asarray(gaussian_transform.transform(v), float)
+            inv_ns = gaussian_transform.inverse_transform
         to_sim_scale = inv_ns
         cond_vals0 = v_ns
     elif transform == "none":
@@ -576,6 +635,16 @@ def sgs_simple_kriging(
     cX_buf[:n] = X
     cz_buf = np.empty(n + m, float)
     cz_buf[:n] = cond_vals0
+    error_buf = np.zeros(n + m, dtype=float)
+    error_buf[:n] = initial_error
+    if obs_error_cov is not None:
+        from VarioCorreKrigE.krig_utils import _gaussian_error_covariance
+        original_error_cov = _gaussian_error_covariance(None,n,error_cov=obs_error_cov)
+        error_matrix = np.zeros((n + m, n + m), dtype=float)
+        error_matrix[:n,:n] = original_error_cov
+    else:
+        error_matrix = None
+
 
     # progress bars
     try:
@@ -619,6 +688,8 @@ def sgs_simple_kriging(
                 max_neighbors=max_neighbors,
                 balltree_leaf_size=balltree_leaf_size,
                 return_weights=False,
+                obs_error_var=error_buf[:ncond],
+                obs_error_cov=None if error_matrix is None else error_matrix[:ncond,:ncond],
             )
 
             mu = float(est[0])

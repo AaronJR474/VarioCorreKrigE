@@ -257,6 +257,90 @@ def pairwise_distances(
     else:
         raise ValueError("distance_type must be 'geographic', 'euclidean', 'angular', or 'cartesian'")
 
+def _covariance_neighbour_indices(coords, targets, params, max_neighbors,
+                                   chunk_cols=64):
+    """Rank potential neighbours using the complete nested covariance function.
+
+    No single ellipsoidal distance represents a mixture with different axes.
+    This computes each structure's covariance for small target batches and
+    retains the exact top-k covariance neighbours, without a pair cap.
+    """
+    from VarioCorreKrigE.anisofit import nested_covariance
+    X=np.asarray(coords,float)
+    T=np.asarray(targets,float)
+    k=min(len(X), int(max_neighbors))
+    indices=np.empty((len(T),k),dtype=np.intp)
+    for start in range(0,len(T),chunk_cols):
+        stop=min(len(T),start+chunk_cols)
+        offsets=X[:,None,:]-T[None,start:stop,:]
+        ranks=nested_covariance(offsets,params,same_observation=False)
+        for j in range(stop-start):
+            indices[start+j]=np.argsort(-ranks[:,j],kind='stable')[:k]
+    return indices
+
+
+def _anisotropic_covariance_nn_nt(coords, targets, *, model_type, params,
+                                  model_family, sigma2=None, jitter=1e-10,
+                                  chunk_cols=None):
+    """Construct stationary anisotropic covariance blocks from physical offsets.
+
+    Unlike a distance-only kernel, this retains signed 2D/3D separations until
+    they have been projected onto the principal axes. Nugget variance is added
+    only on the observation covariance diagonal. A target at the same coordinates
+    is interpreted as a separate latent/independent-nugget observation.
+    """
+    from VarioCorreKrigE.anisofit import covariance, nested_covariance, nested_variance
+
+    if model_family not in ('variogram', 'correlation'):
+        raise ValueError("model_family must be 'variogram' or 'correlation'.")
+    X = np.asarray(coords, dtype=float)
+    XT = np.asarray(targets, dtype=float)
+    if X.ndim != 2 or XT.ndim != 2 or X.shape[1] != XT.shape[1]:
+        raise ValueError('Coordinate and target arrays must have matching 2D shapes.')
+    dim = int(params.get('spatial_dim',
+                  params['structures'][0]['params']['spatial_dim'] if 'structures' in params else -1))
+    if X.shape[1] != dim:
+        raise ValueError('Coordinate dimension differs from anisotropic model.')
+    effective = dict(params)
+    if model_type == 'nested':
+        total = nested_variance(params)
+        kernel = lambda h, same: nested_covariance(h, effective, same_observation=same)
+    else:
+        total = float(effective['c0']) + float(effective['b'])
+        kernel = lambda h, same: covariance(h, effective, model_type, same_observation=same)
+    if not np.isfinite(total) or total <= 0:
+        raise ValueError('Anisotropic total variance must be positive and finite.')
+    if model_family == 'correlation' and sigma2 is not None:
+        if float(sigma2) <= 0 or not np.isfinite(sigma2):
+            raise ValueError('sigma2 must be positive and finite.')
+        factor = float(sigma2) / total
+        if model_type == 'nested':
+            effective['structures'] = [dict(s, params={**s['params'],
+                  'c0':s['params']['c0']*factor,
+                  'b':s['params'].get('b',0.)*factor}) for s in params['structures']]
+            effective['b'] = effective.get('b',0.)*factor
+        else:
+            effective['c0'] *= factor
+            effective['b'] *= factor
+        total = float(sigma2)
+
+    n, m = len(X), len(XT)
+    Cnn = np.empty((n, n), dtype=float)
+    Cnt = np.empty((n, m), dtype=float)
+    step = max(1, int(chunk_cols)) if chunk_cols is not None else max(1, min(256, n, m))
+    for j0 in range(0, n, step):
+        j1 = min(n, j0 + step)
+        h = X[:, None, :] - X[None, j0:j1, :]
+        Cnn[:, j0:j1] = kernel(h, False)
+    # Diagonal is the observation's own covariance, with nugget.
+    np.fill_diagonal(Cnn, total * (1.0 + jitter))
+    for j0 in range(0, m, step):
+        j1 = min(m, j0 + step)
+        h = X[:, None, :] - XT[None, j0:j1, :]
+        Cnt[:, j0:j1] = kernel(h, False)
+    return Cnn, Cnt, total
+
+
 # balltree/max neighbour search helpers
 def _prepare_balltree_coordinates(
     X: np.ndarray,
@@ -336,6 +420,7 @@ def query_nearest_neighbors_balltree(
     distance_type: str = "euclidean",
     max_neighbors: Optional[int] = None,
     balltree_leaf_size: int = 40,
+    params: Optional[dict] = None,
 ) -> np.ndarray:
     """
     Query nearest observation indices for each target using BallTree.
@@ -361,13 +446,33 @@ def query_nearest_neighbors_balltree(
 
     Notes
     -----
-    For `distance_type='geographic'`, neighbor ranking is based on BallTree's
-    haversine metric on [lat, lon] in radians. This is used only for selecting
-    neighbors; the actual covariance matrices are still built later using the
-    package's standard distance machinery.
+    For `distance_type='geographic'`, neighbour ranking uses haversine distance.
+    When ``params`` is a single anisofit model, neighbours are ranked by the
+    fitted principal-axis metric. For a nested model, neighbours are ranked
+    by their *total* covariance across structures. No anisotropic geographic
+    distances are silently constructed: supply projected Cartesian coordinates.
     """
-    X_tree, metric = _prepare_balltree_coordinates(coords, distance_type)
-    XT_tree, _ = _prepare_balltree_coordinates(targets, distance_type)
+    if isinstance(params, dict) and 'structures' in params:
+        if distance_type not in ('cartesian','euclidean'):
+            raise ValueError('Nested covariance neighbourhoods require projected coordinates.')
+        X = np.asarray(coords, float)
+        if max_neighbors is None:
+            k = len(X)
+        else:
+            k = int(max_neighbors)
+            if k < 1:
+                raise ValueError('max_neighbors must be positive.')
+        return _covariance_neighbour_indices(coords, targets, params, k)
+    if isinstance(params, dict) and 'spatial_dim' in params:
+        if distance_type not in ('cartesian', 'euclidean'):
+            raise ValueError('Anisotropic neighbourhood searches require projected Cartesian coordinates.')
+        from VarioCorreKrigE.anisofit import transform_coordinates
+        X_tree = transform_coordinates(coords, params)
+        XT_tree = transform_coordinates(targets, params)
+        metric = 'euclidean'
+    else:
+        X_tree, metric = _prepare_balltree_coordinates(coords, distance_type)
+        XT_tree, _ = _prepare_balltree_coordinates(targets, distance_type)
 
     n = X_tree.shape[0]
     if n == 0:
@@ -548,6 +653,23 @@ def _resolve_custom_variogram_components(theta):
 
     return theta_eff, c0, b, sigma2
 
+def _observation_error_variances(error_var, n, *, name="obs_error_var"):
+    """Return n nonnegative observation-error variances (not standard deviations).
+
+    The errors are independent of one another and of the latent spatial field.
+    Scalar values apply equally to all observations; None means exact measurements.
+    The spatial model nugget is separate and must not be added again here.
+    """
+    if error_var is None:
+        return np.zeros(n, dtype=float)
+    arr = np.asarray(error_var, dtype=float)
+    if arr.ndim == 0:
+        arr = np.full(n, float(arr))
+    if arr.ndim != 1 or arr.size != n or not np.all(np.isfinite(arr)) or np.any(arr < 0):
+        raise ValueError(f"{name} must be a finite nonnegative scalar or a length-{n} array of variances.")
+    return arr
+
+
 def build_covariance_nn_nt(
     coords: np.ndarray,
     targets: np.ndarray,
@@ -561,6 +683,7 @@ def build_covariance_nn_nt(
     projection: str = "WGS84",
     jitter: float = 1e-10,
     chunk_cols: Optional[int] = None,
+    obs_error_var=None,
 ) -> Tuple[np.ndarray, np.ndarray, float]:
     """
     Build (C_nn, C_nt) from either a variogram or correlation kernel.
@@ -573,23 +696,56 @@ def build_covariance_nn_nt(
     theta : sequence of float, optional
         Callable-order parameter vector. Used only when `params` is not given.
     params : dict, optional
-        Preferred parameter representation.
-        - Variogram: should contain at least c0 and b, plus the model shape params
-          (e.g., r, beta, s, c).
-        - Correlation: may contain alpha directly, or c0 and b, plus the model
-          shape params.
+        Preferred editable parameter dictionary.
+        - Isotropic variogram: c0, b and model shape parameters (r, beta, s).
+        - Isotropic correlation: alpha or c0 and b, plus the shape parameters.
+        - Single anisotropic structure: spatial_dim, ordered principal ranges,
+          azimuth, dip/roll where relevant, c0 and b from anisofit.
+        - Nested anisotropy: model_type='nested' with params['structures'] as
+          a list of {'model_type': kernel, 'params': anisotropy_dict}, and an
+          optional independent top-level nugget b. Each component is valid.
+        In anisotropic modes, coordinates must be projected Cartesian East,
+        North[, Depth] with positive Depth downward; no 3D geographic fallback.
     sigma2 : float, optional
-        Total variance scale for correlation models. If provided, it overrides the
-        total sill implied by `params`. The parameter split from `params` is then
-        interpreted only in relative terms.
+        Optional total variance scale for correlation models. If supplied,
+        rescale the structured and nugget components proportionally; the
+        relative correlation shape is unchanged.
 
     Returns
     -------
     C_nn : (n, n) ndarray
     C_nt : (n, m) ndarray
     sigma2_used : float
-        Total variance placed on the diagonal.
+        Marginal variance of the prediction field, excluding measurement error.
+        Nugget variance is treated as an independent field component and is not
+        shared by distinct colocated observations.
+
+    Notes
+    -----
+    ``obs_error_var`` is an additional nonnegative observation error variance
+    (scalar or one per input observation), not a standard deviation. It is added
+    only to ``diag(C_nn)``. The kriging target remains a separate realization of
+    the model nugget at coincident coordinates; ``C_nt`` does not include the
+    measurement error or the independent nugget. Hence the returned prediction
+    variance concerns the spatial field, not a future noisy measurement.
     """
+
+    if isinstance(params, dict) and ('spatial_dim' in params or 'structures' in params):
+        if theta is not None:
+            raise ValueError('For anisotropic models supply params, not theta.')
+        if distance_type not in ('cartesian', 'euclidean'):
+            raise ValueError('Anisotropic covariance requires projected Cartesian coordinates.')
+        if ('structures' in params) != (model_type == 'nested'):
+            raise ValueError("Use model_type='nested' with params['structures'], "
+                             'or a standard model_type for single anisotropy.')
+        C_nn, C_nt, total = _anisotropic_covariance_nn_nt(
+            coords, targets, model_type=model_type, params=params,
+            model_family=model_family, sigma2=sigma2, jitter=jitter,
+            chunk_cols=chunk_cols,
+        )
+        C_nn[np.diag_indices_from(C_nn)] += _observation_error_variances(
+            obs_error_var, len(coords))
+        return C_nn, C_nt, total
 
     D_nn, D_nt = pairwise_distances(
         coords, targets,
@@ -664,12 +820,19 @@ def build_covariance_nn_nt(
 
         C_nn = sigma2_used * R_nn
         C_nt = sigma2_used * R_nt
+        if alpha < 1.0:
+            # Distinct co-located observations share structured variance only.
+            # Target locations are separate from observation identities.
+            C_nn = np.where(D_nn == 0.0, c0, C_nn)
+            C_nt = np.where(D_nt == 0.0, c0, C_nt)
         np.fill_diagonal(C_nn, sigma2_used)
 
     else:
         raise ValueError("model_family must be 'variogram' or 'correlation'")
 
-    C_nn[np.diag_indices_from(C_nn)] += (jitter * sigma2_used)
+    C_nn[np.diag_indices_from(C_nn)] += (
+        jitter * sigma2_used + _observation_error_variances(obs_error_var, len(coords))
+    )
     return C_nn, C_nt, sigma2_used
 
 
@@ -796,3 +959,187 @@ def build_blocks_all(blocks_nn, blocks_nt, blocks_tt):
         TO = OT.T
         out[k] = np.block([[OO, OT], [TO, TT]])
     return out
+# -----------------------------------------------------------------------------
+# Shared Gaussian observation and prediction conventions (v1.8)
+# -----------------------------------------------------------------------------
+
+def gaussian_mean_design(n_primary, n_secondary=0, n_targets=1,
+                         *, constraints="known"):
+    """Construct mean-design matrices for primary-variable prediction.
+
+    Parameters
+    ----------
+    n_primary, n_secondary, n_targets : int
+        Numbers of primary observations, secondary observations and primary
+        prediction targets. All observations must be ordered primary first.
+    constraints : {'known', 'ordinary', 'common', 'separate', 'primary_unknown'}
+        ``known``: no unknown intercepts (simple kriging/cokriging).
+        ``ordinary``/``common``: one common intercept across all variables.
+        ``separate``: independently unknown primary and secondary intercepts.
+        ``primary_unknown``: one unknown primary intercept; secondary mean
+        must be supplied separately as a known offset.
+
+    Returns
+    -------
+    F_observation : ndarray, shape (n_primary+n_secondary, p)
+    F_target : ndarray, shape (n_targets, p)
+
+    Notes
+    -----
+    The default here is 'known' as befits a low-level utility. The public
+    ordinary-cokriging default remains 'common' on its standardized scale.
+    With one secondary observation and separate unknown means its weight must
+    be zero. The 'primary_unknown' case permits nonzero secondary weights.
+    """
+    nz, ny, nt = (int(n_primary), int(n_secondary), int(n_targets))
+    if nz < 0 or ny < 0 or nt < 0:
+        raise ValueError("Observation and target counts must be nonnegative.")
+    key = str(constraints).lower().strip()
+    if key == "known":
+        return np.zeros((nz+ny, 0)), np.zeros((nt, 0))
+    if key in ("ordinary", "common"):
+        return np.ones((nz+ny, 1)), np.ones((nt, 1))
+    if key == "primary_unknown":
+        F = np.zeros((nz+ny, 1))
+        F[:nz, 0] = 1.0
+        return F, np.ones((nt, 1))
+    if key == "separate":
+        if not nz or not ny:
+            raise ValueError("Separate unknown means require both variables.")
+        F = np.zeros((nz+ny, 2))
+        F[:nz, 0] = 1.0
+        F[nz:, 1] = 1.0
+        T = np.zeros((nt, 2))
+        T[:, 0] = 1.0
+        return F, T
+    raise ValueError("constraints must be 'known', 'common', 'separate', or 'primary_unknown'.")
+
+
+def _gaussian_error_covariance(error_var, n, *, error_cov=None):
+    """Validate known Gaussian observation-error covariance.
+
+    Independent variances (scalar/array) and an optional full covariance are
+    *additive*: both must describe different error components if both used.
+    Error covariance is required to be symmetric and positive semidefinite.
+    """
+    E = np.diag(_observation_error_variances(error_var, n))
+    if error_cov is None:
+        return E
+    C = np.asarray(error_cov, dtype=float)
+    if C.shape != (n, n) or not np.all(np.isfinite(C)):
+        raise ValueError(f"error_cov must be a finite ({n}, {n}) covariance matrix.")
+    scale = max(1., np.max(np.abs(C))) if C.size else 1.
+    if not np.allclose(C, C.T, atol=1.e-12*scale, rtol=1.e-12):
+        raise ValueError("error_cov must be symmetric.")
+    C = 0.5 * (C + C.T)
+    if np.linalg.eigvalsh(C).min(initial=0.) < -1.e-10*scale:
+        raise ValueError("error_cov must be positive semidefinite.")
+    return E + C
+
+
+def build_gaussian_covariance_blocks(coords, targets, *, model_family, model_type,
+                                     params=None, theta=None, sigma2=None,
+                                     distance_type="euclidean", projection="WGS84",
+                                     obs_error_var=None, obs_error_cov=None,
+                                     target_type="new", same_observation_indices=None,
+                                     future_error_var=None, jitter=0.0):
+    """Build covariance blocks for *identified* Gaussian prediction targets.
+
+    The model field is ``Z = S + eta`` (structured field plus microscale
+    nugget); observations are ``Y = Z + epsilon``. Error covariance belongs
+    only in the observed block unless predicting a new noisy measurement.
+
+    target_type : {'new', 'same', 'smooth', 'future'}
+        'new' predicts a separate spatial-process value (independent nugget)
+        even when a target shares an observation coordinate. This preserves the
+        historical VarioCorreKrigE convention.
+        'same' predicts the *identical* underlying process values indexed by
+        ``same_observation_indices``; their nugget is shared with observations.
+        'smooth' predicts only the spatially correlated component S.
+        'future' predicts a future noisy observation (new nugget + new error).
+
+    Returns
+    -------
+    K_oo, C_ot, C_tt : ndarray
+        Observation covariance, observation-to-target covariance, and target
+        covariance. No random draws or mean assumptions are made here.
+    """
+    X = np.asarray(coords, float)
+    XT = np.asarray(targets, float)
+    if X.ndim != 2 or XT.ndim != 2 or X.shape[1] != XT.shape[1]:
+        raise ValueError("coords and targets must be 2D arrays of matching spatial dimension.")
+    n, m = len(X), len(XT)
+    if not n or not m:
+        raise ValueError("At least one conditioning observation and target are required.")
+    typ = str(target_type).lower()
+    if typ not in ("new", "same", "smooth", "future"):
+        raise ValueError("target_type must be 'new', 'same', 'smooth' or 'future'.")
+    kwargs = dict(model_family=model_family, model_type=model_type,
+                  theta=theta, params=params, sigma2=sigma2,
+                  distance_type=distance_type, projection=projection,
+                  jitter=0.0)
+    Coo, Cot, total = build_covariance_nn_nt(X, XT, **kwargs)
+    Ctt, _, _ = build_covariance_nn_nt(XT, XT, **kwargs)
+    # Numerically isolate nugget variance by contrasting covariance of an
+    # identified process value with an independent colocated process value.
+    _, C_self_new, _ = build_covariance_nn_nt(XT[:1], XT[:1], **kwargs)
+    nugget = float(total - C_self_new[0, 0])
+    tol = 1.e-10 * max(1.0, abs(total))
+    if nugget < -tol:
+        raise ValueError("The model implies a negative nugget variance.")
+    nugget = max(0., nugget)
+    if typ == "smooth":
+        Ctt[np.diag_indices_from(Ctt)] -= nugget
+    elif typ == "same":
+        if same_observation_indices is None:
+            raise ValueError("target_type='same' requires same_observation_indices.")
+        ii = np.asarray(same_observation_indices, dtype=int)
+        if ii.shape != (m,) or np.any(ii < 0) or np.any(ii >= n):
+            raise ValueError("same_observation_indices must contain one valid observation index per target.")
+        if not np.allclose(X[ii], XT, rtol=0, atol=0):
+            raise ValueError("Identity targets must have exactly the corresponding observation coordinates.")
+        Cot[ii, np.arange(m)] += nugget
+        Ctt += nugget * (ii[:, None] == ii[None, :]) * (1.0 - np.eye(m))
+    elif same_observation_indices is not None:
+        raise ValueError("same_observation_indices is only meaningful for target_type='same'.")
+    if typ == "future":
+        Ctt[np.diag_indices_from(Ctt)] += _observation_error_variances(
+            future_error_var, m, name="future_error_var")
+    elif future_error_var is not None:
+        raise ValueError("future_error_var applies only to target_type='future'.")
+    K = Coo + _gaussian_error_covariance(obs_error_var, n, error_cov=obs_error_cov)
+    if jitter:
+        if jitter < 0:
+            raise ValueError("jitter must be nonnegative.")
+        K[np.diag_indices_from(K)] += float(jitter)*max(total,1.)
+    return K, Cot, 0.5*(Ctt+Ctt.T)
+
+
+def _build_kriging_matrices(coords, targets, *, model_family, model_type,
+                            theta=None, params=None, sigma2=None,
+                            distance_type="euclidean", projection="WGS84",
+                            jitter=1e-10, chunk_cols=None,
+                            obs_error_var=None, obs_error_cov=None,
+                            target_type="new", same_observation_indices=None,
+                            future_error_var=None):
+    """Shared SK/OK covariance dispatch, retaining the original default path.
+
+    Returns (K, C_ot, target_marginal_variances). The exact legacy covariance
+    calculations are preserved when the new observation/target controls are not
+    requested.
+    """
+    if target_type == "new" and obs_error_cov is None and future_error_var is None and same_observation_indices is None:
+        K,C,variance = build_covariance_nn_nt(
+            coords,targets,model_family=model_family,model_type=model_type,
+            theta=theta,params=params,sigma2=sigma2,distance_type=distance_type,
+            projection=projection,jitter=jitter,chunk_cols=chunk_cols,
+            obs_error_var=obs_error_var)
+        return K,C,np.full(len(targets),variance)
+    K,C,T = build_gaussian_covariance_blocks(
+        coords,targets,model_family=model_family,model_type=model_type,
+        theta=theta,params=params,sigma2=sigma2,distance_type=distance_type,
+        projection=projection,obs_error_var=obs_error_var,
+        obs_error_cov=obs_error_cov,target_type=target_type,
+        same_observation_indices=same_observation_indices,
+        future_error_var=future_error_var,jitter=jitter)
+    return K,C,np.diag(T).copy()

@@ -7,6 +7,7 @@ bootstrap uncertainty; grouped fitting; and matrix-style auto/cross summaries.
 """
 
 
+import warnings
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -2036,7 +2037,7 @@ def _fit_correlation_from_binned_data(
     model_type,
     weight_fn=None,
     weight_params=None,
-    max_lagfit_factor=2.0,
+    xmax_factor=2.0,
     fix_alpha=True,
     plot=False,
     bin_size=None,
@@ -2044,6 +2045,8 @@ def _fit_correlation_from_binned_data(
     correlation_type="pearsonr",
     experimental_label="Experimental",
     y_label=None,
+    plot_path=None,
+    bootstrap_payload=None,
 ):
     """
     Fit one correlation model from already-aggregated lag-bin ordinates.
@@ -2068,7 +2071,7 @@ def _fit_correlation_from_binned_data(
         Bin-level weighting scheme. None or ``'ols'`` gives equal weights.
     weight_params : sequence, dict, or None, default None
         Parameters passed to `compute_distance_weights`.
-    max_lagfit_factor : float or None, default 2.0
+    xmax_factor : float or None, default 2.0
         Upper range-bound multiplier used by `make_init_and_bounds`.
     fix_alpha : bool, default True
         If True, fix ``alpha=1``. If False, estimate the positive-lag scale in
@@ -2078,14 +2081,17 @@ def _fit_correlation_from_binned_data(
     bin_size : float or None, default None
         Bin width used for bar width and the smooth-curve x limit.
     max_distance : float or None, default None
-        Retained for internal call compatibility. Plotting follows the archived
-        behaviour and ends at the upper edge of the final valid lag bin.
+        Requested maximum plot lag. When supplied, the fitted curve reaches
+        this limit rather than stopping at the final populated bin.
     correlation_type : str, default 'pearsonr'
         Estimator label used on the y axis.
     experimental_label : str, default 'Experimental'
         Legend label for the empirical points.
     y_label : str or None, default None
         Optional y-axis label. If None, use the standard auto-correlation label.
+    plot_path : str or Path or None, default None
+        Optional output image path when plot=True.
+
     Returns
     -------
     h_lag : ndarray, shape (k, 1)
@@ -2163,7 +2169,7 @@ def _fit_correlation_from_binned_data(
         model_type,
         h,
         g,
-        xmax_factor=max_lagfit_factor,
+        xmax_factor=xmax_factor,
         fix_alpha=fix_alpha,
     )
 
@@ -2197,9 +2203,8 @@ def _fit_correlation_from_binned_data(
         else:
             bin_size_plot = float(bin_size)
 
-        x_plot_max = float(
-            np.max(h_lag[:, 0]) + 0.5 * bin_size_plot
-        )
+        x_plot_max = (float(max_distance) if max_distance is not None
+                      else float(np.max(h_lag[:, 0]) + 0.5 * bin_size_plot))
 
         xlag_fit = np.linspace(0.0, x_plot_max, 1000)
         rho_pred = model_fn(xlag_fit, *theta_hat)
@@ -2230,6 +2235,24 @@ def _fit_correlation_from_binned_data(
             label=experimental_label,
             zorder=5,
         )
+
+        if bootstrap_payload is not None:
+            boot = bootstrap_payload
+            first = True
+            for curve in boot["model_samples"]:
+                if np.any(np.isfinite(curve)):
+                    ax1.plot(xlag_fit, curve, color="0.7", lw=0.8, alpha=0.2,
+                             label="Resampled fits" if first else None, zorder=1)
+                    first = False
+            if np.any(np.isfinite(boot["model_q05"])):
+                label = (f"Leave-one-index-out {boot['ci'][0]:g}-{boot['ci'][1]:g}% envelope"
+                         if boot["method"] == "index" else
+                         f"Bootstrap {boot['ci'][0]:g}-{boot['ci'][1]:g}% CI")
+                ax1.fill_between(xlag_fit, boot["model_q05"], boot["model_q95"],
+                                 color="tab:orange", alpha=0.2, label=label, zorder=2)
+            if np.any(np.isfinite(boot["model_mean"])):
+                ax1.plot(xlag_fit, boot["model_mean"], color="tab:orange", lw=2,
+                         label="Replicate mean", zorder=3)
 
         _plot_correlation_model_piecewise(
             ax1,
@@ -2284,7 +2307,10 @@ def _fit_correlation_from_binned_data(
         ax1.set_ylabel(y_label)
         ax1.set_xlabel("lag distance")
         plt.subplots_adjust(hspace=0.0)
-        plt.show()
+        if plot_path is not None:
+            fig.savefig(plot_path, dpi=200, bbox_inches="tight")
+        else:
+            plt.show()
         plt.close(fig)
 
     return h_lag, n_obs, rho, params, r2_wls, r2_ols
@@ -2300,7 +2326,7 @@ def correfit(
     model_type,
     weight_fn=None,
     weight_params=None,
-    max_lagfit_factor=2,
+    xmax_factor=2.0,
     fix_alpha=True,
     plot=False,
     bootstrap=None,
@@ -2311,6 +2337,9 @@ def correfit(
     balltree_leaf_size=40,
     max_neighbors=None,
     query_chunk_size=512,
+    fit_method=None,
+    likelihood_options=None,
+    axes=None,
 ):
     """
     Estimate an empirical correlogram and fit a parametric correlation model.
@@ -2361,7 +2390,7 @@ def correfit(
     weight_params : dict, sequence, or None, default None
         Parameters for `compute_distance_weights`. Sequence order is
         ``[b, alpha]``; dictionary keys are ``{'b', 'alpha'}``.
-    max_lagfit_factor : float, default 2
+    xmax_factor : float or None, default 2.0
         Upper range-bound multiplier passed to `make_init_and_bounds`.
     fix_alpha : bool, default True
         If True, fix ``alpha=1``. If False, estimate the positive-lag scale in
@@ -2369,6 +2398,20 @@ def correfit(
     plot : bool, default False
         If True, plot lag counts, empirical correlations, the fitted model, and
         bootstrap curves when requested.
+    fit_method : {None, 'ols', 'wls', 'ml', 'reml', 'composite'}, default None
+        None preserves the existing empirical correlation-model fit. ML, REML
+        and pairwise composite likelihood instead fit a valid Gaussian
+        covariance to the ORIGINAL measured values; they are available with
+        centered Pearson correlation and projected Euclidean coordinates,
+        not Spearman or uncentred Pearson estimators. The displayed empirical
+        correlations and their fit R² remain descriptive, not the likelihood
+        objective.
+    likelihood_options : dict or None, default None
+        Advanced mean, observation-error, parameter and composite-pair options
+        passed to the shared Gaussian-likelihood estimator.
+    axes : sequence of two Matplotlib axes or None, default None
+        Optionally draw the original two-panel plot on supplied editable axes
+        without adding plot-style or axis-limit keyword arguments.
     bootstrap : int or None, default None
         Number of bootstrap replicates. None disables bootstrapping.
     bootstrap_method : {'pair', 'point'}, default 'pair'
@@ -2431,6 +2474,7 @@ def correfit(
     arbitrary dataframe row permutations. Preserve a stable row order when
     comparing fits.
     """
+
     values = np.asarray(values, dtype=float).ravel()
     coords = np.asarray(coordinates, dtype=float)
     correlation_type = str(correlation_type).lower().strip()
@@ -2467,7 +2511,7 @@ def correfit(
             model_type=model_type,
             weight_fn=weight_fn,
             weight_params=weight_params,
-            max_lagfit_factor=max_lagfit_factor,
+            xmax_factor=xmax_factor,
             fix_alpha=fix_alpha,
             plot=False,
             bin_size=bin_size,
@@ -2476,6 +2520,53 @@ def correfit(
         )
     )
 
+    if fit_method is not None and str(fit_method).lower() not in ('ols','wls','ml','reml','composite'):
+        raise ValueError("fit_method must be None, 'ols', 'wls', 'ml', 'reml', or 'composite'.")
+    # An explicit method must not contradict the weighting convention.
+    # None retains every legacy OLS/WLS setting unchanged.
+    if fit_method is not None and str(fit_method).lower() in ('ols', 'wls'):
+        has_weights = weight_fn is not None and str(weight_fn).lower() != 'ols'
+        if str(fit_method).lower() == 'ols' and has_weights:
+            raise ValueError("fit_method='ols' conflicts with a non-OLS weight_fn.")
+        if str(fit_method).lower() == 'wls' and not has_weights:
+            raise ValueError("fit_method='wls' requires a non-OLS weight_fn.")
+    if str(fit_method).lower() in ('ml','reml','composite'):
+        if distance_type not in ('cartesian','euclidean'):
+            raise ValueError('Gaussian likelihood requires projected Euclidean coordinates.')
+        if correlation_type != 'pearsonr':
+            raise ValueError('Likelihood fits a Gaussian covariance, not the rank or uncentred '
+                             'Pearson estimator. Use correlation_type=pearsonr.')
+        if bootstrap is not None:
+            raise ValueError('Pair bootstrap is not Gaussian-likelihood uncertainty.')
+        from .anisofit import fit_isotropic_likelihood
+        from .variofit import r2_score_weighted
+        initial={'r':float(params['r']),
+                 'c0':max(float(np.var(values))*float(params.get('alpha',1.)),1e-3),
+                 'b':0. if fix_alpha else max(float(np.var(values))*float(1.-params.get('alpha',1.)),1e-3)}
+        if 'beta' in params:initial['beta']=params['beta']
+        if 's' in params:initial['s']=params['s']
+        fitted,likelihood_diagnostics=fit_isotropic_likelihood(
+            coords,values,model_type=model_type,method=str(fit_method).lower(),
+            initial=initial,fix_nugget=fix_alpha,fix_sill=False,
+            likelihood_options=likelihood_options)
+        sigma2=float(fitted['c0']+fitted['b'])
+        shape=[fitted['r']]
+        if model_type=='powered_exponential':shape.append(fitted['beta'])
+        if model_type=='matern':shape.append(fitted['s'])
+        shape.append(float(fitted['c0']/sigma2))
+        params=pack_params(model_type,shape,sigma2=sigma2)
+        params['estimation']={'method':str(fit_method).lower(),
+                              'nll':likelihood_diagnostics['nll'],
+                              'diagnostics':likelihood_diagnostics}
+        h=h_lag.ravel();g=rho.ravel();m=n_obs.ravel()
+        if weight_fn is None or str(weight_fn).lower()=='ols':weights=np.ones_like(h)
+        else:
+            wpars=weight_params if weight_params is not None else [0.25*float(h.max()),1.]
+            if isinstance(wpars,dict):wpars=[wpars.get('b',.25*float(h.max())),wpars.get('alpha',1.)]
+            weights=compute_distance_weights(h,m,weight_type=weight_fn,weight_params=wpars)
+        fitted_bins=CORRELATION_MODELS[model_type](h,*theta_from_params(params,model_type))
+        r2_wls=r2_score_weighted(g,fitted_bins,w=weights)
+        r2_ols=r2_score_weighted(g,fitted_bins,w=None)
     theta_hat = np.asarray(theta_from_params(params, model_type), dtype=float)
     xlag_fit = np.linspace(
         0.0,
@@ -2590,7 +2681,7 @@ def correfit(
                     model_type=model_type,
                     weight_fn=weight_fn,
                     weight_params=weight_params,
-                    max_lagfit_factor=max_lagfit_factor,
+                    xmax_factor=xmax_factor,
                     fix_alpha=fix_alpha,
                     plot=False,
                     bin_size=bin_size,
@@ -2647,10 +2738,15 @@ def correfit(
         params["bootstrap"] = boot
 
     if plot:
-        fig = plt.figure(figsize=(12, 7), dpi=200)
-        gs_plot = gridspec.GridSpec(2, 1, height_ratios=[1, 3])
-
-        ax0 = plt.subplot(gs_plot[0])
+        if axes is None:
+            fig = plt.figure(figsize=(12, 7), dpi=200)
+            gs_plot = gridspec.GridSpec(2, 1, height_ratios=[1, 3])
+            ax0 = plt.subplot(gs_plot[0])
+        else:
+            if len(axes) != 2 or axes[0].figure is not axes[1].figure:
+                raise ValueError('axes must be two axes belonging to one Matplotlib figure.')
+            ax0, ax1 = axes
+            fig = ax0.figure
         ax0.bar(
             h_lag[:, 0],
             n_obs[:, 0],
@@ -2663,7 +2759,8 @@ def correfit(
         if yt.size > 1:
             ax0.set_yticks(yt[1:])
 
-        ax1 = plt.subplot(gs_plot[1], sharex=ax0)
+        if axes is None:
+            ax1 = plt.subplot(gs_plot[1], sharex=ax0)
         ax1.plot(
             h_lag[:, 0],
             rho[:, 0],
@@ -2745,6 +2842,11 @@ def correfit(
                     zorder=3,
                 )
 
+        if fit_method in ('ml', 'reml', 'composite'):
+            fit_label = (f'{fit_method.upper()} model, descriptive '
+                         rf'$R^2$ (lag bins) = {r2_ols:.2f}')
+        else:
+            fit_label = r"Model, $R^2$ (WLS|OLS) = %.2f|%.2f" % (r2_wls, r2_ols)
         _plot_correlation_model_piecewise(
             ax1,
             xlag_fit,
@@ -2753,10 +2855,7 @@ def correfit(
             color="k",
             lw=2.0,
             ls="-",
-            label=(
-                r"Model, $R^2$ (WLS|OLS) = %.2f|%.2f"
-                % (r2_wls, r2_ols)
-            ),
+            label=fit_label,
             zorder=4,
         )
 
@@ -2796,12 +2895,488 @@ def correfit(
         )
         ax1.set_xlabel("lag distance")
         plt.subplots_adjust(hspace=0.0)
-        plt.show()
-        plt.close(fig)
+        if axes is None:
+            plt.show()
+            plt.close(fig)
 
     return h_lag, n_obs, rho, params, r2_wls, r2_ols
 
+def correfitpool(
+    df,
+    values_col,
+    index_col,
+    coord_cols,
+    distance_type,
+    max_distance,
+    bin_size,
+    correlation_type,
+    model_type,
+    weight_fn=None,
+    weight_params=None,
+    xmax_factor=2.0,
+    fix_alpha=True,
+    plot=False,
+    plot_path=None,
+    show_progress=True,
+    balltree_leaf_size=40,
+    max_neighbors=None,
+    lag_repr="center",
+    query_chunk_size=512,
+    bootstrap=None, bootstrap_method="pair", bootstrap_ci=(2.5, 97.5), random_state=None,
+):
+    """Fit one correlogram to pairs pooled across independent spatial fields.
+
+    Spatial pairs are formed within each group given by `index_col`, never
+    between groups. Each eligible pair contributes once to its lag bin.
+    The pooled correlation is computed from *all* paired values, not from
+    an average of correlations estimated separately for each group.
+
+    For centered and uncentered Pearson, each bin accumulates the moments
+    N, sum(x), sum(y), sum(x**2), sum(y**2), sum(x*y). This requires memory
+    proportional to the number of bins, even for large pooled datasets.
+    Exact Spearman correlations instead retain pooled paired observations
+    within each bin until ranks can be computed. Their memory requirement
+    therefore scales with the total number of retained pairs.
+
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        Observations from one or more independent spatial fields.
+    values_col : str
+        Column containing the scalar values whose spatial correlation is fitted.
+    index_col : str
+        Independent field identifier. Only observations with identical group IDs
+        can form pairs; rows with missing group IDs are ignored.
+    coord_cols : str or sequence of str
+        Coordinate columns. For geographic use (latitude, longitude) in degrees;
+        for Cartesian use (x, y); for Euclidean use one or more linear columns;
+        and for angular use a single angle in degrees.
+    distance_type : {'geographic', 'geographical', 'cartesian', 'euclidean', 'angular'}
+        Spatial separation metric. Geographic lags are in kilometres.
+    max_distance, bin_size : float
+        Maximum retained separation and equal-width lag bin size.
+    correlation_type : {'pearsonr', 'uncentered pearsonr', 'spearman'}
+        Correlation estimator applied to the combined within-group pair samples.
+    model_type : str
+        Model name in `CORRELATION_MODELS`.
+    weight_fn : str or None, default None
+        Fit weighting as in `correfit`. None or 'ols' uses equal bin weights.
+    weight_params : sequence, dict, or None, default None
+        Optional parameters for the distance-weighting function.
+    xmax_factor : float or None, default 2.0
+        Upper bound on range-like parameters relative to the largest fitted lag.
+        None leaves the upper bound open.
+    fix_alpha : bool, default True
+        True fixes the positive-lag scale to one; False estimates it in (0, 1].
+    plot : bool, default False
+        Display the familiar two-panel count/correlation fit.
+    plot_path : str or None, default None
+        Save that figure to this path when plotting, instead of displaying it.
+    show_progress : bool, default True
+        Display a group-level progress bar.
+    balltree_leaf_size : int, default 40
+        BallTree leaf size.
+    max_neighbors : int or None, default None
+        Nearest-forward-neighbour cap per observation; None retains all pairs.
+        A finite cap is an approximation that depends on observation ordering.
+    lag_repr : {'center', 'edge', 'upper'}, default 'center'
+        Representative lag coordinate for each bin.
+    query_chunk_size : int, default 512
+        Source observations per neighbour-query chunk. Smaller values reduce
+        temporary memory without changing the pair population.
+
+    bootstrap : int, 'all', or None, default None
+        Number of bootstrap replicates. None disables resampling. For
+        bootstrap_method='index', use 'all' to omit each group exactly once,
+        or an integer to select up to that many distinct omissions.
+    bootstrap_method : {'pair', 'point', 'index'}, default 'pair'
+        'pair' resamples all pooled within-group pairs with replacement;
+        'point' resamples sites within each group independently (so repeated
+        coordinates can occur);
+        'index' omits each chosen group in turn (leave-one-index-out jackknife).
+        Pearson moments are recomputed from each pooled replicate, not from
+        averages of within-group correlations. Exact pair and Spearman
+        resampling can require substantial memory.
+    bootstrap_ci : tuple of float, default (2.5, 97.5)
+        Pointwise percentile limits for fitted curves. For 'index' these are
+        leave-one-out sensitivity envelopes, not confidence intervals.
+    random_state : int or None, default None
+        Reproducible seed for random resampling or selecting a group subset.
+
+    Returns
+    -------
+    h_lag, n_obs, rho : ndarray, each shape (k, 1)
+        Lag centres, counts and pooled empirical correlation for valid bins.
+    params : dict
+        Fitted model parameters, using the same convention as `correfit`.
+        Resampling metadata is added under params["bootstrap"] when requested.
+    r2_wls, r2_ols : float
+        Weighted and ordinary coefficients of determination.
+
+    Notes
+    -----
+    The unique-pair orientation is the same as `correfit`: source values use
+    the smaller row index within their field and target values the larger.
+    Correlations are not generally invariant to reversing the orientation
+    of only some pairs, so preserve a stable row ordering within fields.
+
+    This is *pair-pooled* estimation, not an average of field correlograms;
+    groups with more pairs contribute more to each pooled bin. No cross-group
+    pairs are constructed.
+    """
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError("df must be a pandas.DataFrame.")
+    if not np.isfinite(max_distance) or max_distance <= 0:
+        raise ValueError("max_distance must be finite and positive.")
+    if not np.isfinite(bin_size) or bin_size <= 0:
+        raise ValueError("bin_size must be finite and positive.")
+
+    dt = str(distance_type).lower().strip()
+    if dt == "geographical":
+        dt = "geographic"
+    if dt not in ("geographic", "cartesian", "euclidean", "angular"):
+        raise ValueError("Unknown distance_type.")
+
+    correlation_type = str(correlation_type).lower().strip()
+    if correlation_type not in ("pearsonr", "uncentered pearsonr", "spearman"):
+        raise ValueError("Unknown correlation_type.")
+    if model_type not in CORRELATION_MODELS:
+        raise ValueError(f"Invalid model_type: {model_type}")
+
+    columns = [coord_cols] if isinstance(coord_cols, str) else list(coord_cols)
+    if dt in ("geographic", "cartesian") and len(columns) != 2:
+        raise ValueError("Geographic and Cartesian coordinates require two columns.")
+    if dt == "angular" and len(columns) != 1:
+        raise ValueError("Angular coordinates require one column.")
+    if not columns:
+        raise ValueError("At least one coordinate column is required.")
+
+    missing = [c for c in [values_col, index_col, *columns] if c not in df.columns]
+    if missing:
+        raise ValueError(f"Missing required columns in df: {missing}")
+
+    nmax = int(np.ceil(float(max_distance) / float(bin_size)))
+    h_full = _make_lag_axis(nmax, bin_size, lag_repr=lag_repr)
+    counts = np.zeros(nmax, dtype=np.int64)
+    if correlation_type == "spearman":
+        source_parts = [[] for _ in range(nmax)]
+        target_parts = [[] for _ in range(nmax)]
+    else:
+        sum_x = np.zeros(nmax, dtype=np.float64)
+        sum_y = np.zeros(nmax, dtype=np.float64)
+        sum_x2 = np.zeros(nmax, dtype=np.float64)
+        sum_y2 = np.zeros(nmax, dtype=np.float64)
+        sum_xy = np.zeros(nmax, dtype=np.float64)
+
+    groups = df.groupby(index_col, sort=False, observed=True, dropna=True)
+    group_iter = tqdm(groups, total=groups.ngroups, desc="Pooling within-group pairs") if show_progress else groups
+
+    for _, group in group_iter:
+        vals = group[values_col].to_numpy(dtype=float)
+        coords = group[columns].to_numpy(dtype=float)
+        valid_coordinates = np.all(np.isfinite(coords), axis=1)
+        vals = vals[valid_coordinates]
+        coords = coords[valid_coordinates]
+        if vals.size < 2:
+            continue
+        if dt == "geographic" and (np.any(np.abs(coords[:, 0]) > 90) or np.any(np.abs(coords[:, 1]) > 180)):
+            raise ValueError("Geographic coordinates must be (latitude, longitude) in degrees.")
+
+        for i, j, distance in _iter_unique_balltree_pairs(
+            coords, dt, max_distance, bin_size,
+            balltree_leaf_size=balltree_leaf_size,
+            max_neighbors=max_neighbors,
+            query_chunk_size=query_chunk_size,
+        ):
+            x, y = vals[i], vals[j]
+            finite = np.isfinite(x) & np.isfinite(y)
+            if not np.any(finite):
+                continue
+            x, y = x[finite], y[finite]
+            bin_idx = np.minimum(
+                np.floor(distance[finite] / bin_size).astype(np.intp), nmax - 1
+            )
+            counts += np.bincount(bin_idx, minlength=nmax)
+
+            if correlation_type == "spearman":
+                for k in np.unique(bin_idx):
+                    mask = bin_idx == k
+                    source_parts[k].append(x[mask])
+                    target_parts[k].append(y[mask])
+            else:
+                sum_x += np.bincount(bin_idx, weights=x, minlength=nmax)
+                sum_y += np.bincount(bin_idx, weights=y, minlength=nmax)
+                sum_x2 += np.bincount(bin_idx, weights=x*x, minlength=nmax)
+                sum_y2 += np.bincount(bin_idx, weights=y*y, minlength=nmax)
+                sum_xy += np.bincount(bin_idx, weights=x*y, minlength=nmax)
+
+    if not np.any(counts):
+        raise ValueError("No valid within-group spatial pairs were found within max_distance.")
+
+    rho_full = np.full(nmax, np.nan, dtype=np.float64)
+    if correlation_type == "spearman":
+        for k in np.flatnonzero(counts >= 3):
+            x = np.concatenate(source_parts[k])
+            y = np.concatenate(target_parts[k])
+            rho_full[k] = spearmanr_bin(x, y)
+    else:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            if correlation_type == "pearsonr":
+                dx = sum_x2 - sum_x * sum_x / counts
+                dy = sum_y2 - sum_y * sum_y / counts
+                numerator = sum_xy - sum_x * sum_y / counts
+                tol_x = 64.0 * np.finfo(float).eps * np.maximum(sum_x2, 1.0)
+                tol_y = 64.0 * np.finfo(float).eps * np.maximum(sum_y2, 1.0)
+                valid = (counts >= 3) & (dx > tol_x) & (dy > tol_y)
+                rho_full[valid] = numerator[valid] / np.sqrt(dx[valid] * dy[valid])
+            else:
+                denom = np.sqrt(sum_x2 * sum_y2)
+                valid = (counts >= 3) & np.isfinite(denom) & (denom > 0)
+                rho_full[valid] = sum_xy[valid] / denom[valid]
+        finite = np.isfinite(rho_full)
+        rho_full[finite] = np.clip(rho_full[finite], -1.0, 1.0)
+
+    fit = _fit_correlation_from_binned_data(
+        h_full, counts, rho_full,
+        model_type=model_type, weight_fn=weight_fn,
+        weight_params=weight_params, xmax_factor=xmax_factor,
+        fix_alpha=fix_alpha, plot=False if bootstrap is not None else plot,
+        plot_path=plot_path, bin_size=bin_size, max_distance=max_distance,
+        correlation_type=correlation_type,
+    )
+    if bootstrap is None:
+        return fit
+
+    h_lag, n_obs, rho, params, r2_wls, r2_ols = fit
+    xlag_fit = np.linspace(0.0, float(max_distance), 1000)
+    boot = _bootstrap_correfitpool(
+        df=df, values_col=values_col, index_col=index_col, coord_cols=columns,
+        distance_type=dt, max_distance=max_distance, bin_size=bin_size,
+        correlation_type=correlation_type, model_type=model_type, weight_fn=weight_fn,
+        weight_params=weight_params, xmax_factor=xmax_factor, fix_alpha=fix_alpha,
+        lag_repr=lag_repr, balltree_leaf_size=balltree_leaf_size,
+        max_neighbors=max_neighbors, query_chunk_size=query_chunk_size,
+        bootstrap=bootstrap, bootstrap_method=bootstrap_method,
+        bootstrap_ci=bootstrap_ci, random_state=random_state,
+        xlag_fit=xlag_fit, params=params, h_lag=h_lag, n_obs=n_obs,
+    )
+    params["bootstrap"] = boot
+    if plot:
+        _fit_correlation_from_binned_data(
+            h_full, counts, rho_full, model_type=model_type,
+            weight_fn=weight_fn, weight_params=weight_params,
+            xmax_factor=xmax_factor, fix_alpha=fix_alpha, plot=True,
+            bin_size=bin_size, max_distance=max_distance,
+            correlation_type=correlation_type, plot_path=plot_path,
+            bootstrap_payload=boot,
+        )
+    return h_lag, n_obs, rho, params, r2_wls, r2_ols
+
+
 # Main Function: correfitmulti
+
+def _bootstrap_correfitpool(
+    df, values_col, index_col, coord_cols, distance_type, max_distance, bin_size,
+    correlation_type, model_type, weight_fn, weight_params, xmax_factor,
+    fix_alpha, lag_repr, balltree_leaf_size, max_neighbors, query_chunk_size,
+    bootstrap, bootstrap_method, bootstrap_ci, random_state,
+    xlag_fit, params, h_lag, n_obs,
+):
+    """Resample within-field pairs, within-field sites, or leave one field out.
+
+    The index method is deterministic when all fields are omitted in turn.
+    Its replicate envelope is a group sensitivity diagnostic, not a bootstrap CI.
+    """
+    method = str(bootstrap_method).lower().strip()
+    if method not in ("pair", "point", "index"):
+        raise ValueError("bootstrap_method must be 'pair', 'point', or 'index'.")
+    qlo, qhi = map(float, bootstrap_ci)
+    if not 0 <= qlo < qhi <= 100:
+        raise ValueError("bootstrap_ci must satisfy 0 <= lower < upper <= 100.")
+    groups = list(df.groupby(index_col, sort=False, observed=True, dropna=True))
+    if method == "index" and len(groups) < 2:
+        raise ValueError("Leave-one-index-out requires at least two independent groups.")
+    if bootstrap == "all":
+        if method != "index":
+            raise ValueError("bootstrap='all' is only valid for bootstrap_method='index'.")
+        n_boot = len(groups)
+    else:
+        n_boot = int(bootstrap)
+        if n_boot < 1:
+            raise ValueError("bootstrap must be a positive integer or 'all' for index.")
+        if method == "index":
+            n_boot = min(n_boot, len(groups))
+
+    rng = np.random.default_rng(random_state)
+    labels = [name for name, _ in groups]
+    omitted = None
+    if method == "index":
+        picks = (np.arange(len(groups)) if n_boot == len(groups)
+                 else rng.choice(len(groups), size=n_boot, replace=False))
+        omitted = [labels[int(i)] for i in picks]
+
+    nmax = int(np.ceil(max_distance / bin_size))
+    h_full = _make_lag_axis(nmax, bin_size, lag_repr=lag_repr)
+    counts_full = np.zeros(nmax, dtype=float)
+    counts_full[np.searchsorted(h_full, np.asarray(h_lag).ravel())] = np.asarray(n_obs).ravel()
+    rho_boot = np.full((n_boot, nmax), np.nan)
+    model_boot = np.full((n_boot, xlag_fit.size), np.nan)
+    param_keys = [key for key, value in params.items() if np.isscalar(value)]
+    param_boot = {key: np.full(n_boot, np.nan) for key in param_keys}
+    r2w_boot, r2o_boot = np.full(n_boot, np.nan), np.full(n_boot, np.nan)
+    failure_messages = {}
+
+    if method == "pair":
+        distances, sources, targets = [], [], []
+        for _, part in groups:
+            coords = part[list(coord_cols)].to_numpy(float)
+            vals = part[values_col].to_numpy(float)
+            valid = np.isfinite(coords).all(axis=1)
+            if valid.sum() < 2:
+                continue
+            try:
+                d, x, y = _build_correlation_pair_arrays(
+                    vals[valid], coords[valid], distance_type, max_distance, bin_size,
+                    balltree_leaf_size=balltree_leaf_size, max_neighbors=max_neighbors,
+                    query_chunk_size=query_chunk_size,
+                )
+            except ValueError as exc:
+                if "No unique neighbour pairs" in str(exc):
+                    continue
+                raise
+            finite = np.isfinite(x) & np.isfinite(y)
+            if np.any(finite):
+                distances.append(d[finite])
+                sources.append(x[finite])
+                targets.append(y[finite])
+        if not distances:
+            raise ValueError("No pairs are available for pooled pair bootstrap.")
+        d_all = np.concatenate(distances)
+        x_all = np.concatenate(sources)
+        y_all = np.concatenate(targets)
+        corr_fn = {"pearsonr": pearsonr_cen,
+                   "uncentered pearsonr": pearsonr_uncen,
+                   "spearman": spearmanr_bin}[correlation_type]
+
+    # Stream pooled Pearson moments once. For leave-one-index-out we subtract
+    # each group's moments, avoiding O(n_groups**2) neighbour searches.
+    if method == "index" and correlation_type != "spearman":
+        per_group_stats = []
+        totals = np.zeros((6, nmax), dtype=float)
+        for _, part in groups:
+            moments = np.zeros((6, nmax), dtype=float)
+            vals = part[values_col].to_numpy(float)
+            coords = part[list(coord_cols)].to_numpy(float)
+            valid = np.isfinite(coords).all(axis=1)
+            if np.count_nonzero(valid) >= 2:
+                vals, coords = vals[valid], coords[valid]
+                for i, j, dist in _iter_unique_balltree_pairs(
+                    coords, distance_type, max_distance, bin_size,
+                    balltree_leaf_size=balltree_leaf_size,
+                    max_neighbors=max_neighbors, query_chunk_size=query_chunk_size,
+                ):
+                    x, y = vals[i], vals[j]
+                    good = np.isfinite(x) & np.isfinite(y)
+                    if not np.any(good):
+                        continue
+                    x, y = x[good], y[good]
+                    idx = np.minimum(np.floor(dist[good]/bin_size).astype(np.intp), nmax-1)
+                    moments[0] += np.bincount(idx, minlength=nmax)
+                    for row, weights in enumerate((x, y, x*x, y*y, x*y), start=1):
+                        moments[row] += np.bincount(idx, weights=weights, minlength=nmax)
+            per_group_stats.append(moments)
+            totals += moments
+
+    common_kwargs = dict(
+        values_col=values_col, index_col=index_col, coord_cols=coord_cols,
+        distance_type=distance_type, max_distance=max_distance, bin_size=bin_size,
+        correlation_type=correlation_type, model_type=model_type,
+        weight_fn=weight_fn, weight_params=weight_params,
+        xmax_factor=xmax_factor, fix_alpha=fix_alpha, plot=False,
+        show_progress=False, balltree_leaf_size=balltree_leaf_size,
+        max_neighbors=max_neighbors, lag_repr=lag_repr,
+        query_chunk_size=query_chunk_size, bootstrap=None,
+    )
+    model_fn = CORRELATION_MODELS[model_type]
+    for k in range(n_boot):
+        try:
+            if method == "pair":
+                draw = rng.integers(d_all.size, size=d_all.size)
+                h_b, counts_b, rho_full_b, _, _, _ = _binned_correlogram_from_pairs(
+                    d_all[draw], x_all[draw], y_all[draw], bin_size,
+                    max_distance, corr_fn, lag_repr=lag_repr,
+                )
+                rho_boot[k] = rho_full_b.ravel()
+                fit = _fit_correlation_from_binned_data(
+                    h_b, counts_b, rho_full_b, model_type=model_type,
+                    weight_fn=weight_fn, weight_params=weight_params,
+                    xmax_factor=xmax_factor, fix_alpha=fix_alpha, plot=False,
+                    bin_size=bin_size, max_distance=max_distance,
+                    correlation_type=correlation_type,
+                )
+                _, _, _, pfit, r2w, r2o = fit
+            elif method == "index" and correlation_type != "spearman":
+                sums = totals - per_group_stats[int(picks[k])]
+                cnt, sx, sy, sx2, sy2, sxy = sums
+                raw = np.full(nmax, np.nan)
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    if correlation_type == "pearsonr":
+                        vx = sx2 - sx*sx/cnt
+                        vy = sy2 - sy*sy/cnt
+                        cov = sxy - sx*sy/cnt
+                        tx = 64*np.finfo(float).eps*np.maximum(sx2, 1.0)
+                        ty = 64*np.finfo(float).eps*np.maximum(sy2, 1.0)
+                        mask = (cnt >= 3) & (vx > tx) & (vy > ty)
+                        raw[mask] = cov[mask] / np.sqrt(vx[mask]*vy[mask])
+                    else:
+                        den = np.sqrt(sx2*sy2)
+                        mask = (cnt >= 3) & np.isfinite(den) & (den > 0)
+                        raw[mask] = sxy[mask]/den[mask]
+                raw[np.isfinite(raw)] = np.clip(raw[np.isfinite(raw)], -1.0, 1.0)
+                rho_boot[k] = raw
+                fit = _fit_correlation_from_binned_data(
+                    h_full, cnt, raw, model_type=model_type, weight_fn=weight_fn,
+                    weight_params=weight_params, xmax_factor=xmax_factor,
+                    fix_alpha=fix_alpha, plot=False, bin_size=bin_size,
+                    max_distance=max_distance, correlation_type=correlation_type,
+                )
+                _, _, _, pfit, r2w, r2o = fit
+            else:
+                if method == "point":
+                    pieces = [part.iloc[rng.integers(len(part), size=len(part))]
+                              for _, part in groups]
+                    resampled = pd.concat(pieces, ignore_index=True)
+                else:
+                    resampled = pd.concat([part for name, part in groups
+                                           if name != omitted[k]], ignore_index=True)
+                hb, _, rb, pfit, r2w, r2o = correfitpool(df=resampled, **common_kwargs)
+                rho_boot[k, np.searchsorted(h_full, hb.ravel())] = rb.ravel()
+            model_boot[k] = model_fn(xlag_fit, *theta_from_params(pfit, model_type))
+            r2w_boot[k], r2o_boot[k] = r2w, r2o
+            for key in param_keys:
+                param_boot[key][k] = float(pfit[key])
+        except (ValueError, RuntimeError, FloatingPointError) as exc:
+            failure_messages[k] = str(exc)
+
+    with np.errstate(all="ignore"):
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=RuntimeWarning)
+            r_mean, r_lo, r_hi, nr = _bootstrap_summary(rho_boot, qlo, qhi)
+            m_mean, m_lo, m_hi, nm = _bootstrap_summary(model_boot, qlo, qhi)
+    if nm == 0:
+        warnings.warn("No pooled correlation resampling fits succeeded; inspect failure_messages.", RuntimeWarning)
+    return dict(
+        n_bootstrap=n_boot, method=method, ci=(qlo, qhi), random_state=random_state,
+        resampling="leave_one_index_out" if method == "index" else "bootstrap",
+        omitted_indices=omitted, successful_rho_bootstrap=nr,
+        successful_model_bootstrap=nm, failure_messages=failure_messages,
+        h_lag_full=h_full, n_obs_full=counts_full, rho_samples=rho_boot,
+        rho_mean=r_mean, rho_q05=r_lo, rho_q95=r_hi, xlag_fit=xlag_fit.copy(),
+        model_samples=model_boot, model_mean=m_mean, model_q05=m_lo,
+        model_q95=m_hi, param_samples=param_boot,
+        r2_wls_samples=r2w_boot, r2_ols_samples=r2o_boot,
+    )
+
 def correfitmulti(
     df,
     values_col,
@@ -2814,7 +3389,7 @@ def correfitmulti(
     model_type,
     weight_fn=None,
     weight_params=None,
-    max_lagfit_factor=2.0,
+    xmax_factor=2.0,
     fix_alpha=True,
     plot_single=False,
     plot_summary=False,
@@ -2856,7 +3431,7 @@ def correfitmulti(
         Bin weighting scheme.
     weight_params : dict, sequence, or None, default None
         Parameters passed to `compute_distance_weights`.
-    max_lagfit_factor : float, default 2.0
+    xmax_factor : float or None, default 2.0
         Upper range-bound multiplier.
     fix_alpha : bool, default True
         If True, fix ``alpha=1`` in every group.
@@ -2896,6 +3471,7 @@ def correfitmulti(
     statistic memory behaviour of `correfit`. Exact Spearman fits retain paired
     values within each group because global within-bin ranking is required.
     """
+
     required = [values_col, index_col]
     missing = [column for column in required if column not in df.columns]
     if missing:
@@ -2991,7 +3567,7 @@ def correfitmulti(
             model_type=model_type,
             weight_fn=weight_fn,
             weight_params=weight_params,
-            max_lagfit_factor=max_lagfit_factor,
+            xmax_factor=xmax_factor,
             fix_alpha=fix_alpha,
             plot=plot_single,
             lag_repr=lag_repr,
@@ -3265,7 +3841,7 @@ def crosscorrefit(
     model_type,
     weight_fn=None,
     weight_params=None,
-    max_lagfit_factor=2.0,
+    xmax_factor=2.0,
     fix_alpha=True,
     plot=False,
     pair_geometry=None,
@@ -3309,7 +3885,7 @@ def crosscorrefit(
         Bin-level weighting scheme.
     weight_params : dict, sequence, or None, default None
         Parameters passed to `compute_distance_weights`.
-    max_lagfit_factor : float, default 2.0
+    xmax_factor : float or None, default 2.0
         Upper range-bound multiplier.
     fix_alpha : bool, default True
         If True, fix ``alpha=1``. If False, estimate the positive-lag scale.
@@ -3357,6 +3933,7 @@ def crosscorrefit(
     Independently fitted auto- and cross-components are not guaranteed to form
     a jointly positive-semidefinite multivariate correlation model.
     """
+
     values1 = np.asarray(values1, dtype=float).ravel()
     values2 = np.asarray(values2, dtype=float).ravel()
     coords = np.asarray(coordinates, dtype=float)
@@ -3442,7 +4019,7 @@ def crosscorrefit(
         model_type=model_type,
         weight_fn=weight_fn,
         weight_params=weight_params,
-        max_lagfit_factor=max_lagfit_factor,
+        xmax_factor=xmax_factor,
         fix_alpha=fix_alpha,
         plot=plot,
         bin_size=bin_size,
@@ -3466,7 +4043,7 @@ def multicrosscorrefit(
     model_type,
     weight_fn=None,
     weight_params=None,
-    max_lagfit_factor=2.0,
+    xmax_factor=2.0,
     fix_alpha=True,
     plot_single=False,
     plot_matrix=False,
@@ -3536,7 +4113,7 @@ def multicrosscorrefit(
         Bin weighting rule used in every component fit.
     weight_params : dict, sequence, or None, default None
         Parameters passed to `compute_distance_weights`.
-    max_lagfit_factor : float, default 2.0
+    xmax_factor : float or None, default 2.0
         Upper range-bound multiplier used by each component fit.
     fix_alpha : bool, default True
         If True, constrain ``alpha=1`` in every component. If False, estimate
@@ -3586,6 +4163,7 @@ def multicrosscorrefit(
     multivariate correlation model; this function preserves the established
     pairwise fitting design and changes only pair construction and aggregation.
     """
+
     values_cols = list(values_cols)
     if not values_cols:
         raise ValueError("values_cols must contain at least one column name.")
@@ -3678,7 +4256,7 @@ def multicrosscorrefit(
                 model_type=model_type,
                 weight_fn=weight_fn,
                 weight_params=weight_params,
-                max_lagfit_factor=max_lagfit_factor,
+                xmax_factor=xmax_factor,
                 fix_alpha=fix_alpha,
                 plot=plot_single,
                 bin_size=bin_size,
@@ -3861,3 +4439,99 @@ def multicrosscorrefit(
         plt.close(fig)
 
     return summary, results, param_mats, r2_mats
+
+
+# Directional correlograms keep a symmetric public entry point beside correfit.
+def correfitdirect(
+    df=None, values_col=None, index_col=None, coord_cols=None,
+    distance_type="cartesian", max_distance=None, bin_size=None,
+    correlation_type="pearsonr", model_type="exponential",
+    weight_fn=None, weight_params=None, xmax_factor=2.0, fix_alpha=True,
+    azimuth=0.0, tolerance=22.5, bandwidth=None, dip=0.0,
+    mode="index", plot=False, plot_path=None, show_progress=False,
+    balltree_leaf_size=40, max_neighbors=None,
+    lag_repr="center", query_chunk_size=64, on_error="raise",
+    values=None, coordinates=None, vertical_scale=1.0,
+    dip_tolerance=None, horizontal_bandwidth=None, vertical_bandwidth=None,
+):
+    """Fit 2D/3D directional correlograms using correfit's estimators.
+
+    The ``index`` and ``pool`` modes never create cross-field pairs. Pearson
+    and uncentred Pearson use exact streamed pair moments; pooled Spearman
+    retains all within-bin values for exact global ranking. ``fix_alpha=False``
+    fits a positive-lag correlation scale; the same-observation correlation
+    remains one. ``xmax_factor=None`` leaves the upper range bound open.
+
+    ``azimuth`` is clockwise from north; in 3D, ``dip`` and depth are positive
+    downward. The experimental statistics are separate direction-wise fits,
+    not a jointly valid anisotropic covariance model. The output is
+    ``summary, n_obs, rho, results``. Directional bootstrapping is deliberately
+    not included. See ``aniso_utils.correfitdirect`` for full parameter
+    definitions and special cases.
+    """
+    if __package__:
+        from .aniso_utils import correfitdirect as _directional
+    else:
+        from aniso_utils import correfitdirect as _directional
+    return _directional(
+        df=df, values_col=values_col, index_col=index_col, coord_cols=coord_cols,
+        distance_type=distance_type, max_distance=max_distance, bin_size=bin_size,
+        correlation_type=correlation_type, model_type=model_type, weight_fn=weight_fn,
+        weight_params=weight_params, xmax_factor=xmax_factor,
+        fix_alpha=fix_alpha, azimuth=azimuth, tolerance=tolerance,
+        bandwidth=bandwidth, dip=dip, mode=mode, plot=plot, plot_path=plot_path,
+        show_progress=show_progress, balltree_leaf_size=balltree_leaf_size,
+        max_neighbors=max_neighbors, lag_repr=lag_repr,
+        query_chunk_size=query_chunk_size, on_error=on_error,
+        values=values, coordinates=coordinates, vertical_scale=vertical_scale,
+        dip_tolerance=dip_tolerance, horizontal_bandwidth=horizontal_bandwidth,
+        vertical_bandwidth=vertical_bandwidth,
+    )
+
+
+def symmetric_cross_covariance(coordinates, values_primary, values_secondary, *,
+                               max_distance, bin_size, center_primary=None,
+                               center_secondary=None, min_pairs=1):
+    """Row-order invariant even cross-covariance on identical spatial supports.
+
+    At each positive-lag site pair i<j, use BOTH endpoint assignments:
+    0.5*((z1[i]-m1)*(z2[j]-m2)+(z2[i]-m2)*(z1[j]-m1)).
+    This is a centered second moment, not a Pearson correlation estimator.
+    It applies to stationary symmetric/even cross-covariances. Directionally
+    asymmetric cross-covariance models require signed lags instead.
+
+    Inputs are projected Cartesian 2D/3D coordinates with one value from each
+    variable at each identical station/site. Valid complete-case pairs only.
+    The return is a long-form DataFrame including counts and physical lag bins.
+    Existing ``crosscorrefit`` behaviour is preserved for legacy analyses.
+    """
+    from scipy.spatial import cKDTree
+    import pandas as pd
+    x=np.asarray(coordinates,float)
+    a=np.asarray(values_primary,float).ravel()
+    b=np.asarray(values_secondary,float).ravel()
+    if x.ndim!=2 or x.shape[1] not in (2,3) or len(x)!=len(a) or len(a)!=len(b):
+        raise ValueError('Use same-support 2D/3D values and projected coordinates.')
+    if not np.isfinite(x).all() or max_distance<=0 or bin_size<=0:
+        raise ValueError('Invalid coordinates or lag configuration.')
+    valid=np.isfinite(a)&np.isfinite(b)
+    x,a,b=x[valid],a[valid],b[valid]
+    if len(x)<2:raise ValueError('Need two complete colocated observations.')
+    m1=float(np.mean(a) if center_primary is None else center_primary)
+    m2=float(np.mean(b) if center_secondary is None else center_secondary)
+    edges=cKDTree(x).query_pairs(max_distance,output_type='ndarray')
+    nbin=int(np.ceil(max_distance/bin_size))
+    if not len(edges):
+        raise ValueError('No pair separations within maximum distance.')
+    i,j=edges.T
+    d=np.linalg.norm(x[i]-x[j],axis=1)
+    good=(d>0)&(d<=max_distance)
+    i,j,d=i[good],j[good],d[good]
+    index=np.minimum(np.floor(d/bin_size).astype(int),nbin-1)
+    moments=.5*((a[i]-m1)*(b[j]-m2)+(b[i]-m2)*(a[j]-m1))
+    cnt=np.bincount(index,minlength=nbin)
+    sums=np.bincount(index,weights=moments,minlength=nbin)
+    h=(np.arange(nbin)+.5)*bin_size
+    keep=cnt>=min_pairs
+    return pd.DataFrame({'h_lag':h[keep], 'n_pairs':cnt[keep],
+                         'cross_covariance':sums[keep]/cnt[keep]})
