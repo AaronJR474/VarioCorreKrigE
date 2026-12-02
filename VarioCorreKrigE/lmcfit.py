@@ -973,25 +973,14 @@ def lmc_observation_covariance(fields, structures, *, include_observation_error=
     if any(z.shape[1]!=dim for z in xlist):raise ValueError('Dimension mismatch among fields.')
     if n>max_observations:raise ValueError('Exact multivariate covariance exceeds explicit dense limit.')
     labels=np.asarray(labels,int);coords=np.vstack(xlist)
-    offs=coords[:,None,:]-coords[None,:,:]
-    K=np.zeros((n,n),float)
-    for s in structures:
-        B=np.asarray(s['B'],float)
-        if B.shape!=(len(fs),len(fs)) or not np.allclose(B,B.T,atol=1e-9) or np.linalg.eigvalsh(B).min()<-1e-8:
-            raise ValueError('LMC coregionalization B must be PSD with correct shape.')
-        if s['model_type']=='nugget':
-            _check_cross_nugget_replicates(xlist, B, groups if has_groups else None)
-            unit=(np.all(offs==0,axis=-1) &
-                  ((labels[:,None]!=labels[None,:]) | np.eye(n,dtype=bool))).astype(float)
-        else:
-            par=s['params'];_check_params(par,s['model_type'])
-            if int(par['spatial_dim'])!=dim:raise ValueError('Spatial dimension mismatch.')
-            frame=principal_frame(par['azimuth'],par.get('dip',0.),par.get('roll',0.),dim)
-            scales=([par['r_major'],par['r_minor']] if dim==2 else
-                    [par['r_major'],par['r_intermediate'],par['r_tertiary']])
-            q=np.linalg.norm((offs@frame)/np.asarray(scales),axis=-1)
-            unit=_structural_correlation(q,s['model_type'],par)
-        K+=B[labels[:,None],labels[None,:]]*unit
+    # Both prediction and likelihood covariances use the same LMC kernel
+    # evaluator. Check ambiguous colocated replicate nuggets first.
+    for component in structures:
+        if component['model_type']=='nugget':
+            _check_cross_nugget_replicates(xlist, np.asarray(component['B'],float),
+                                           groups if has_groups else None)
+    K=lmc_cross_covariance(coords, labels, coords, labels, structures,
+                          same_observation=np.eye(n,dtype=bool))
     # Independent realizations are separate Gaussian fields even when two
     # observations share spatial coordinates. Cross-variable covariance is
     # preserved *within* a realization, zero between different realizations.
@@ -1002,6 +991,75 @@ def lmc_observation_covariance(fields, structures, *, include_observation_error=
         diagonal=np.concatenate(errors)
         K.flat[::n+1]+=diagonal
     return K
+
+
+def lmc_cross_covariance(coords_a, variables_a, coords_b, variables_b, structures,
+                         *, same_observation=None):
+    """Evaluate a valid LMC cross-covariance between arbitrary observations.
+
+    Parameters
+    ----------
+    coords_a, coords_b : (n, d), (m, d) arrays
+        Projected Cartesian coordinates in consistent units (d=2 or 3).
+    variables_a, variables_b : (n,), (m,) integer arrays
+        Zero-based variable indices into each LMC coregionalization matrix.
+        Locations and variables need not be collocated or equally sampled.
+    structures : sequence of dict
+        Existing fitted LMC structures with ``model_type``, ``params`` and PSD
+        coregionalization ``B``. A nugget structure uses ``model_type='nugget'``.
+    same_observation : (n, m) bool array, optional
+        Identify the *same original observation* on both sides. When omitted,
+        independent same-variable observations do not share nugget covariance,
+        even when their coordinates coincide. Cross-variable nugget is shared
+        only at exactly collocated coordinates.
+
+    Returns
+    -------
+    covariance : (n, m) ndarray
+        Covariance of the latent LMC fields, excluding measurement error.
+
+    Notes
+    -----
+    A positive-semidefinite B alone does not resolve whether duplicate records
+    represent repeated independent observations. Ambiguous cross-variable
+    nuggets should be checked before assembling the observation covariance
+    (see ``lmc_observation_covariance``).
+    """
+    from .anisofit import _structural_correlation, principal_frame, _check_params
+    xa=np.asarray(coords_a,float);xb=np.asarray(coords_b,float)
+    ia=np.asarray(variables_a,dtype=int);ib=np.asarray(variables_b,dtype=int)
+    if xa.ndim!=2 or xb.ndim!=2 or xa.shape[1]!=xb.shape[1] or xa.shape[1] not in (2,3):
+        raise ValueError('Coordinate arrays must have the same 2D or 3D dimension.')
+    if ia.shape!=(len(xa),) or ib.shape!=(len(xb),) or not (np.isfinite(xa).all() and np.isfinite(xb).all()):
+        raise ValueError('Invalid coordinates or variable labels.')
+    n,m=len(xa),len(xb)
+    if same_observation is None: same=np.zeros((n,m),bool)
+    else:
+        same=np.asarray(same_observation,bool)
+        if same.shape!=(n,m):raise ValueError('same_observation has incompatible shape.')
+    delta=xa[:,None,:]-xb[None,:,:]
+    cov=np.zeros((n,m),float)
+    for structure in structures:
+        B=np.asarray(structure['B'],float)
+        if B.ndim!=2 or B.shape[0]!=B.shape[1] or np.any(ia<0) or np.any(ib<0) or np.any(ia>=len(B)) or np.any(ib>=len(B)):
+            raise ValueError('Variable indices do not match LMC B dimensions.')
+        if not np.isfinite(B).all() or not np.allclose(B,B.T,rtol=1e-10,atol=1e-10) or np.linalg.eigvalsh(B).min()<-1e-9:
+            raise ValueError('Every LMC coregionalization matrix must be symmetric PSD.')
+        if structure['model_type']=='nugget':
+            matches=np.all(delta==0.,axis=-1)
+            kernel=matches & ((ia[:,None]!=ib[None,:]) | same)
+        else:
+            params=structure['params']
+            _check_params(params,structure['model_type'])
+            d=int(params['spatial_dim'])
+            if d!=xa.shape[1]:raise ValueError('LMC spatial dimensions do not match coordinates.')
+            frame=principal_frame(params['azimuth'],params.get('dip',0.),params.get('roll',0.),d)
+            rr=([params['r_major'],params['r_minor']] if d==2 else
+                [params['r_major'],params['r_intermediate'],params['r_tertiary']])
+            q=np.linalg.norm((delta@frame)/np.asarray(rr),axis=-1)
+            kernel=_structural_correlation(q,structure['model_type'],params)
+        cov+=B[ia[:,None],ib[None,:]]*kernel
+    return cov
 
 
 def bootstrap_composite_lmc(fields, *, model_template, fitted_structures, fit_diagnostics,

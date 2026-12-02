@@ -939,3 +939,75 @@ def sgs_simple_kriging_custom_corr(
         sims[rix, :] = sim
 
     return sims
+
+def simple_kriging_covariance(values, covariance_obs, covariance_obs_targets,
+                              target_variance, *, mean=0., mean_obs=None,
+                              mean_targets=None, obs_error_var=None,
+                              obs_error_cov=None, return_weights=False):
+    """Simple kriging from user-supplied covariance blocks.
+
+    The covariance may be stationary, nonstationary, user-defined, multilevel
+    or derived from a physically motivated covariance model. Its validity is
+    the user's responsibility. This function does not create or fit a kernel.
+
+    Parameters
+    ----------
+    values : (n,) array
+        Observations on the same scale as the means.
+    covariance_obs : (n,n) array
+        Symmetric latent observation covariance, excluding measurement error.
+    covariance_obs_targets : (n,m) array
+        Latent observation-to-target covariance. For a distinct target, do
+        not include an independent nugget contribution at coincident sites.
+    target_variance : float or (m,) array
+        Marginal latent target variances, including the target's nugget.
+    mean : float, default 0
+        Known constant mean. With nonstationary known means, supply both
+        mean_obs and mean_targets instead.
+    mean_obs, mean_targets : scalar or arrays, optional
+        Known mean values at observations and targets, respectively.
+    obs_error_var : float or (n,) array, optional
+        Independent measurement-error variances (not standard deviations).
+    obs_error_cov : (n,n) array, optional
+        Additional known correlated observation-error covariance.
+    return_weights : bool, default False
+        Return the (m,n) kriging weights as a third output.
+
+    Notes
+    -----
+    Supply prediction locations in manageable batches. This function needs
+    only the diagonal of the target covariance, not an (m,m) dense matrix.
+    For conditional *field simulation*, use ``gaussian_conditioner`` with
+    the full target covariance. The returned variance is conditional on the
+    supplied covariance and known means; parameter uncertainty is excluded.
+    """
+    from scipy.linalg import cho_factor, cho_solve
+    z=np.asarray(values,float).reshape(-1);n=len(z)
+    K=np.asarray(covariance_obs,float);C=np.asarray(covariance_obs_targets,float)
+    if K.shape!=(n,n) or C.ndim!=2 or C.shape[0]!=n:
+        raise ValueError('Incompatible covariance block dimensions.')
+    m=C.shape[1]
+    if not np.isfinite(K).all() or not np.isfinite(C).all() or not np.allclose(K,K.T,rtol=1e-10,atol=1e-10):
+        raise ValueError('Covariance blocks must be finite and observation covariance symmetric.')
+    tar=np.broadcast_to(np.asarray(target_variance,float),(m,))
+    mo=np.broadcast_to(np.asarray(mean if mean_obs is None else mean_obs,float),(n,))
+    mt=np.broadcast_to(np.asarray(mean if mean_targets is None else mean_targets,float),(m,))
+    oe=np.zeros(n) if obs_error_var is None else np.broadcast_to(np.asarray(obs_error_var,float),(n,))
+    if np.any(~np.isfinite(tar)) or np.any(tar<0) or not np.isfinite(mo).all() or not np.isfinite(mt).all() or not np.isfinite(oe).all() or np.any(oe<0):
+        raise ValueError('Nonfinite inputs or negative marginal/measurement-error variances.')
+    if obs_error_cov is not None:
+        E=np.asarray(obs_error_cov,float)
+        if E.shape!=(n,n) or not np.isfinite(E).all() or not np.allclose(E,E.T,atol=1e-10) or np.linalg.eigvalsh(E).min()<-1e-9:
+            raise ValueError('obs_error_cov must be symmetric positive semidefinite.')
+        K=K+E
+    K=K.copy();K[np.diag_indices_from(K)]+=oe
+    try:factor=cho_factor(K,lower=True,check_finite=False)
+    except np.linalg.LinAlgError as exc:
+        raise np.linalg.LinAlgError('Observation covariance is not positive definite; check duplicates, errors and kernels.') from exc
+    W=cho_solve(factor,C,check_finite=False)
+    est=mt+(z-mo) @ W
+    variance=tar-np.sum(C*W,axis=0)
+    if np.any(variance < -1e-8*max(1.,float(np.max(tar,initial=0)))):
+        raise np.linalg.LinAlgError('Negative conditional variance; full joint covariance is invalid.')
+    variance=np.maximum(0.,variance)
+    return (est,variance,W.T) if return_weights else (est,variance)

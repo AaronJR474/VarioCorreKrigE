@@ -8498,8 +8498,10 @@ def transform_super_secondary(secondary_variable, model):
 def bayesian_update(
     primary_mean,
     primary_variance,
-    secondary_variable,
+    secondary_variable=None,
     *,
+    secondary_conditional_mean=None,
+    secondary_conditional_variance=None,
     secondary_model=None,
     correlation_matrix=None,
     cross_correlations=None,
@@ -8517,9 +8519,16 @@ def bayesian_update(
         Values must be in the same primary units as the calibration model.
         Ordinary and universal kriging variances must not be substituted
         without checking the required shared Gaussian-prior assumptions.
-    secondary_variable : DataFrame or array_like
-        Secondary values at the **target locations**, in the same row order
-        as the primary SK estimates. Shape (n,p); 1D for one secondary.
+    secondary_variable : DataFrame or array_like, optional
+        Secondary values at target locations (n,p). Omit only when providing
+        external secondary conditional means and variances directly.
+    secondary_conditional_mean, secondary_conditional_variance : scalar or (n,) array_like, optional
+        External secondary-only Gaussian conditional moments on the PRIMARY
+        modelling scale. Supply both instead of secondary_variable/model. These
+        must share the primary_prior_mean/std marginal Gaussian distribution.
+        They may vary by location. They must not reuse the primary conditioning
+        observations or encode those observations through an already updated
+        secondary predictor; doing so would count the same data twice.
     secondary_model : dict, optional
         Output of ``fit_super_secondary``. Supplies correlations and the
         calibration means and standard deviations. A super-secondary field
@@ -8557,47 +8566,62 @@ def bayesian_update(
     See Zhang, Erten and Deutsch (2020), 'Bayesian Updating for Combining
     Conditional Distributions', Geostatistics Lessons.
     """
-    if secondary_model is not None:
-        if correlation_matrix is not None or cross_correlations is not None or secondary_means is not None or secondary_stds is not None:
-            raise ValueError('Supply secondary_model or explicit correlation and calibration inputs, not both.')
-        model=secondary_model
+    external = secondary_conditional_mean is not None or secondary_conditional_variance is not None
+    if external:
+        if secondary_conditional_mean is None or secondary_conditional_variance is None:
+            raise ValueError('Supply both secondary_conditional_mean and secondary_conditional_variance.')
+        if secondary_variable is not None or secondary_model is not None or correlation_matrix is not None or cross_correlations is not None or secondary_means is not None or secondary_stds is not None:
+            raise ValueError('External secondary conditionals replace, rather than augment, secondary correlation inputs.')
+        m2_raw=np.atleast_1d(np.asarray(secondary_conditional_mean,float))
+        u2_raw=np.atleast_1d(np.asarray(secondary_conditional_variance,float))
+        n=max(len(m2_raw),len(u2_raw),np.size(primary_mean),np.size(primary_variance))
+        mu0=float(primary_prior_mean);sd0=float(primary_prior_std)
     else:
-        if correlation_matrix is None or cross_correlations is None:
-            raise ValueError('Supply secondary_model or both correlation_matrix and cross_correlations.')
-        model=fit_super_secondary(correlation_matrix=correlation_matrix,
-            cross_correlations=cross_correlations,
-            secondary_means=secondary_means, secondary_stds=secondary_stds,
-            primary_mean=primary_prior_mean, primary_std=primary_prior_std)
-    x,_=_secondary_matrix(secondary_variable,names=model.get('secondary_names'),
-                          n_variables=len(model['weights']))
-    n=len(x)
+        if secondary_model is not None:
+            if correlation_matrix is not None or cross_correlations is not None or secondary_means is not None or secondary_stds is not None:
+                raise ValueError('Supply secondary_model or explicit correlation and calibration inputs, not both.')
+            model=secondary_model
+        else:
+            if correlation_matrix is None or cross_correlations is None:
+                raise ValueError('Supply secondary_model or both correlation_matrix and cross_correlations.')
+            model=fit_super_secondary(correlation_matrix=correlation_matrix,
+                cross_correlations=cross_correlations,
+                secondary_means=secondary_means, secondary_stds=secondary_stds,
+                primary_mean=primary_prior_mean, primary_std=primary_prior_std)
+        x,_=_secondary_matrix(secondary_variable,names=model.get('secondary_names'),
+                              n_variables=len(model['weights']))
+        n=len(x)
+        mu0=float(model['primary_mean']);sd0=float(model['primary_std'])
     m1=np.broadcast_to(np.asarray(primary_mean,float), (n,))
     v1=np.broadcast_to(np.asarray(primary_variance,float), (n,))
     if not np.all(np.isfinite(m1)) or not np.all(np.isfinite(v1)) or np.any(v1 < 0):
         raise ValueError('Primary conditional means must be finite and variances nonnegative.')
-    mu0=float(model['primary_mean']); sd0=float(model['primary_std'])
-    if sd0 <= 0:
-        raise ValueError('Primary marginal standard deviation must be positive.')
+    if sd0 <= 0 or not np.isfinite(sd0) or not np.isfinite(mu0):
+        raise ValueError('Primary marginal mean and standard deviation must be finite, with positive standard deviation.')
     y1=(m1-mu0)/sd0
     u1=v1/sd0**2
     if np.any(u1 > 1+1e-8):
         raise ValueError('Primary conditional variance exceeds marginal variance; check SK variance scale and conditioning assumptions.')
     u1=np.clip(u1,0.,1.)
-    x_std=(x-model['secondary_means'])/model['secondary_stds']
-    m2=x_std @ model['weights']
-    u2=float(model['conditional_variance'])
-    # Numerically stable natural-parameter update for a standard Gaussian prior.
-    # Handle exact conditioning as a limiting case without division by zero.
-    if u2 <= 1e-12:
-        hard = u1 <= 1e-12
-        if np.any(hard & (np.abs(y1 - m2) > 1e-7)):
-            raise ValueError('The primary and secondary models give inconsistent deterministic values.')
-        updated=np.where(hard,y1,m2)
-        uv=np.zeros(n)
+    if external:
+        m2=np.broadcast_to(m2_raw,(n,))/sd0 - mu0/sd0
+        u2=np.broadcast_to(u2_raw,(n,))/sd0**2
     else:
-        denom=u1+u2-u1*u2
-        updated=np.where(u1<=1e-12, y1, (u2*y1+u1*m2)/np.maximum(denom,1e-300))
-        uv=np.where(u1<=1e-12, 0., u1*u2/np.maximum(denom,1e-300))
+        x_std=(x-model['secondary_means'])/model['secondary_stds']
+        m2=x_std @ model['weights']
+        u2=np.full(n,float(model['conditional_variance']))
+    if not np.isfinite(m2).all() or not np.isfinite(u2).all() or np.any(u2<0) or np.any(u2>1+1e-8):
+        raise ValueError('Secondary conditional moments must be finite and variances within the common marginal variance.')
+    u2=np.clip(u2,0.,1.)
+    # Both conditionals share the same Gaussian marginal prior. This update
+    # requires the conditional-independence screening assumption.
+    hard_primary=u1<=1e-12;hard_secondary=u2<=1e-12
+    if np.any(hard_primary & hard_secondary & (np.abs(y1-m2)>1e-7)):
+        raise ValueError('Primary and secondary conditionals provide inconsistent exact values.')
+    denom=u1+u2-u1*u2
+    updated=np.where(hard_primary,y1,np.where(hard_secondary,m2,
+         (u2*y1+u1*m2)/np.maximum(denom,1e-300)))
+    uv=np.where(hard_primary|hard_secondary,0.,u1*u2/np.maximum(denom,1e-300))
     return mu0+sd0*updated, sd0**2*np.maximum(uv,0.)
 
 
@@ -8670,3 +8694,145 @@ def transform_lmc_super_secondary(structures, model, *, primary_index=0,
             new.setdefault('model_family','variogram')
         reduced.append(new)
     return reduced
+
+
+def multivariate_cokriging(fields, targets, structures, *, target_variable=0,
+                            target_mean=0., max_neighbors=32,
+                            max_exact_observations=1500, observation_error_cov=None,
+                            jitter=0., chunk_size=512,
+                            return_diagnostics=False):
+    """Simple cokriging of any component of a fitted multivariate LMC.
+
+    Each field is a dictionary with ``coords`` (n_i, 2 or 3), ``values`` (n_i,),
+    and optional ``mean`` (scalar or n_i values) and
+    ``observation_error_var`` (scalar or n_i *variances*). All coordinates must
+    be projected Cartesian in the same linear units used by the spatial LMC.
+    Fields can have unequal sampling supports and do not need to be collocated.
+
+    ``target_variable`` selects the predicted field and ``target_mean`` is its
+    *known* mean (scalar or one value per target). Class-dependent or external
+    mean surfaces may be passed here. This is simple, not ordinary, cokriging:
+    mean estimation uncertainty is not included.
+
+    ``chunk_size`` limits observation-to-target covariance blocks when all
+    observations are used, so only one global Cholesky factor is required.
+    ``max_neighbors`` is the maximum number of nearest conditioning records
+    PER variable for each target, selected by Cartesian distance. Set None
+    for exact global conditioning (subject to ``max_exact_observations``).
+    Neighbourhood selection is independent of the LMC anisotropic distance;
+    the LMC covariance itself is evaluated with the proper rotated geometry.
+
+    ``observation_error_cov`` optionally supplies a full (N, N) correlated
+    measurement-error covariance in the concatenated field ordering. Per-field
+    observation_error_var is independent error and is always added separately;
+    do not count the same uncertainty twice. The returned variance concerns a
+    new latent field value, not a future noisy measurement. The independent
+    target nugget is included in its marginal variance, but is not correlated
+    with same-variable observations unless the target is explicitly the same
+    recorded observation (not supported by this interface).
+
+    Dense local covariance systems are factored using Cholesky; no matrix
+    inversion or implicit PSD repair is performed. Returns (mean, variance),
+    or (mean, variance, diagnostics) when requested.
+    """
+    from scipy.linalg import cho_factor, cho_solve
+    from scipy.spatial import cKDTree
+    from .lmcfit import lmc_cross_covariance, _check_cross_nugget_replicates
+    fs=list(fields)
+    if len(fs)<2:raise ValueError('At least two spatial variables are required.')
+    q=len(fs);t=int(target_variable)
+    if not 0<=t<q:raise ValueError('Invalid target_variable index.')
+    xs=[];zs=[];mus=[];errors=[];vars_=[]
+    for k,f in enumerate(fs):
+        x=np.asarray(f['coords'],float);v=np.asarray(f['values'],float).ravel()
+        if x.ndim!=2 or x.shape[1] not in (2,3) or not len(x) or len(x)!=len(v) or not np.isfinite(x).all() or not np.isfinite(v).all():
+            raise ValueError(f'Invalid coordinates or values for field {k}.')
+        if xs and x.shape[1]!=xs[0].shape[1]:raise ValueError('All fields must have the same spatial dimension.')
+        mu=np.broadcast_to(np.asarray(f.get('mean',0.),float),(len(x),)).copy()
+        e=np.broadcast_to(np.asarray(f.get('observation_error_var',0.),float),(len(x),)).copy()
+        if not np.isfinite(mu).all() or not np.isfinite(e).all() or np.any(e<0):
+            raise ValueError('Means must be finite and measurement-error variances nonnegative.')
+        xs.append(x);zs.append(v);mus.append(mu);errors.append(e)
+        vars_.append(np.full(len(x),k,int))
+    tar=np.asarray(targets,float)
+    if tar.ndim!=2 or tar.shape[1]!=xs[0].shape[1] or not np.isfinite(tar).all():
+        raise ValueError('targets must have the same Cartesian coordinate dimension as fields.')
+    target_mu=np.broadcast_to(np.asarray(target_mean,float),(len(tar),)).copy()
+    if not np.isfinite(target_mu).all():raise ValueError('Invalid target_mean values.')
+    coords=np.vstack(xs);values=np.concatenate(zs);mean=np.concatenate(mus)
+    labels=np.concatenate(vars_);error=np.concatenate(errors)
+    n=len(coords);m=len(tar)
+    E=None if observation_error_cov is None else np.asarray(observation_error_cov,float)
+    if E is not None:
+        if E.shape!=(n,n) or not np.isfinite(E).all() or not np.allclose(E,E.T,atol=1e-10):
+            raise ValueError('observation_error_cov must be a finite symmetric (N,N) matrix.')
+        if np.linalg.eigvalsh(E).min()<-1e-9:
+            raise ValueError('observation_error_cov must be positive semidefinite.')
+    if max_neighbors is None and n>max_exact_observations:
+        raise ValueError('The global dense system exceeds max_exact_observations; supply max_neighbors.')
+    if max_neighbors is not None and (int(max_neighbors)<1 or int(max_neighbors)!=max_neighbors):
+        raise ValueError('max_neighbors must be a positive integer or None.')
+    if float(jitter)<0:raise ValueError('jitter cannot be negative.')
+    # A collocated, correlated cross-nugget needs a well-defined observation
+    # identity; reject ambiguous duplicate observations before local solving.
+    for s in structures:
+        if s['model_type']=='nugget':_check_cross_nugget_replicates(xs,np.asarray(s['B'],float))
+    total=np.asarray([sum(np.asarray(s['B'])[t,t] for s in structures)],float).item()
+    if total<0:raise ValueError('Invalid negative target variance.')
+    output=np.empty(m,float);variance=np.empty(m,float)
+    indices=np.cumsum([0]+list(map(len,xs)))
+    trees=[cKDTree(x) for x in xs] if max_neighbors is not None else None
+    counts=np.empty(m,int)
+    if int(chunk_size)<1:raise ValueError('chunk_size must be positive.')
+    if max_neighbors is None:
+        K=lmc_cross_covariance(coords,labels,coords,labels,structures,
+                               same_observation=np.eye(n,dtype=bool))
+        K.flat[::n+1]+=error+float(jitter)
+        if E is not None:K+=E
+        try:factor=cho_factor(K,lower=True,check_finite=False)
+        except np.linalg.LinAlgError as exc:
+            raise np.linalg.LinAlgError('Global LMC observation covariance is not positive definite.') from exc
+        for a in range(0,m,int(chunk_size)):
+            b=min(m,a+int(chunk_size))
+            C=lmc_cross_covariance(coords,labels,tar[a:b],np.full(b-a,t),structures)
+            w=cho_solve(factor,C,check_finite=False)
+            output[a:b]=target_mu[a:b]+(values-mean) @ w
+            variance[a:b]=total-np.sum(C*w,axis=0)
+            counts[a:b]=n
+        threshold=1e-8*max(1.,total)
+        if np.any(variance < -threshold):
+            raise np.linalg.LinAlgError('Negative conditional variance: check joint LMC and observation-error covariance.')
+        variance=np.maximum(variance,0.)
+        if return_diagnostics:
+            return output,variance,dict(n_observations=n,n_targets=m,
+                local_observations=counts,conditional_target='new latent field value')
+        return output,variance
+    for i in range(m):
+        if max_neighbors is None: ids=np.arange(n)
+        else:
+            parts=[]
+            for k,tree in enumerate(trees):
+                _, ii=tree.query(tar[i],k=min(int(max_neighbors),len(xs[k])))
+                parts.extend((np.atleast_1d(ii).astype(int)+indices[k]).tolist())
+            ids=np.asarray(parts,dtype=int)
+        counts[i]=len(ids)
+        xx=coords[ids];ll=labels[ids]
+        if len(ids)>max_exact_observations:raise ValueError('Local covariance exceeds max_exact_observations.')
+        K=lmc_cross_covariance(xx,ll,xx,ll,structures,same_observation=np.eye(len(ids),dtype=bool))
+        K.flat[::len(ids)+1]+=error[ids]+float(jitter)
+        if E is not None:K+=E[np.ix_(ids,ids)]
+        C=lmc_cross_covariance(xx,ll,tar[i:i+1],np.array([t]),structures)
+        try: factor=cho_factor(K,lower=True,check_finite=False)
+        except np.linalg.LinAlgError as ex:
+            raise np.linalg.LinAlgError('LMC observation covariance is not positive definite. Check nuggets, errors and duplicate locations.') from ex
+        w=cho_solve(factor,C,check_finite=False)[:,0]
+        output[i]=target_mu[i]+w @ (values[ids]-mean[ids])
+        variance[i]=total - C[:,0] @ w
+    threshold=1e-8*max(1.,total)
+    if np.any(variance < -threshold):
+        raise np.linalg.LinAlgError('Negative conditional variance: check joint LMC and observation error covariance.')
+    variance=np.maximum(variance,0.)
+    if return_diagnostics:
+        return output,variance,dict(n_observations=n,n_targets=m,
+              local_observations=counts,conditional_target='new latent field value')
+    return output,variance
