@@ -7,7 +7,7 @@ This repository was created to perform the estimation of variogram and correlati
 2) Kriging Estimates of values at unknown locations
 3) Sequential Gaussian Simulation (SGS) for statistically robust estimates at unknown locations
 
-Version **3.0.0** extends these workflows to directional variograms and correlograms, 2D/3D anisotropy, nested covariance models, multivariate Linear Models of Coregionalization (LMC), and likelihood-based estimation using ML, REML and pairwise composite likelihood. The existing OLS/WLS methods, custom models, editable fitted-parameter dictionaries, kriging and simulation workflows are retained.
+Version **3.0.0** extends these workflows to directional variograms and correlograms, 2D/3D anisotropy, nested covariance models, multivariate Linear Models of Coregionalization (LMC), and likelihood-based estimation using ML, REML and pairwise composite likelihood. It also introduces universal kriging, locally varying mean simple kriging, indicator variograms and correlograms, indicator kriging and sequential indicator simulation, together with super-secondary aggregation and multivariate Bayesian updating. The existing OLS/WLS methods, custom models, editable fitted-parameter dictionaries, kriging and simulation workflows are retained.
 
 Refer to [Theory](https://github.com/AaronJR474/VarioCorreKrigE/blob/main/theory.ipynb) for getting a quick overview of the process for estimating semivariance and correlation whereby models are developed. [Theory](https://github.com/AaronJR474/VarioCorreKrigE/blob/main/theory.ipynb) also provides an overview of the available kernels and some of the underlying assumptions required to conduct robust geostatistical analyses.
 
@@ -110,6 +110,8 @@ from VarioCorreKrigE.variofit import VARIOGRAM_MODELS
 
 ![sgs](https://github.com/AaronJR474/VarioCorreKrigE/blob/main/Examples/Data/sgs.png)
 
+Simple kriging also accepts `mean="lvm"`, with known mean values supplied at both observation and prediction locations. These means may come from a physical model, external covariates or an explicitly evaluated polynomial trend. The residual covariance can be stationary even when the mean varies spatially. See the universal and LVM examples below.
+
 ### 5. `okrig.py`: Estimation of Ordinary Kriging with predefined or custom models
 
 Ordinary kriging supports estimation with an unknown constant mean and includes corresponding SGS implementations.
@@ -134,7 +136,7 @@ from VarioCorreKrigE.cckrig import (
 
 ![cckrig](https://github.com/AaronJR474/VarioCorreKrigE/blob/main/Examples/Data/cckrig.png)
 
-The cokriging examples retain the original Geostatistics Lessons reproduction and demonstrate isotropic, anisotropic and LMC covariance specifications. The general multivariate LMC fitter supports more than two variables; the current public cokriging prediction functions remain bivariate.
+The cokriging examples retain the original Geostatistics Lessons reproduction and demonstrate isotropic, anisotropic and LMC covariance specifications. The general multivariate LMC fitter supports more than two variables; the current public cokriging prediction functions remain bivariate. Super-secondary aggregation and Bayesian updating offer complementary ways to use multiple collocated secondary variables without replacing the existing cokriging solvers (Section 13).
 
 ### 7. `bayes_krig.py`: Empirical Bayesian Kriging (EBK)
 
@@ -199,6 +201,62 @@ from VarioCorreKrigE.cmvns import cmvns
 
 ![Conditional multivariate Gaussian simulation](https://raw.githubusercontent.com/AaronJR474/VarioCorreKrigE/main/Examples/Data/readme_cmvns.png)
 
+### 11. Universal Kriging and Locally Varying Mean Simple Kriging (new in v3.0.0)
+
+Universal kriging (UK) models an unknown spatial drift using polynomial, externally supplied or user-defined basis functions. Locally varying mean simple kriging (LVM-SK) instead takes **known mean values** at the observation and prediction locations. For example, a polynomial mean whose coefficients are known can be evaluated and supplied through LVM-SK; if the coefficients are unknown, UK can estimate them while accounting for drift-estimation uncertainty.
+
+```python
+from VarioCorreKrigE.ukrig import universal_kriging
+from VarioCorreKrigE.skrig import simple_kriging
+```
+
+The [Universal and LVM-SK notebook](Examples/VarioCorreKrige_ukrig_lvm_examples.ipynb) compares SK, OK, UK and LVM-SK using the same observations and covariance model, including polynomial trends, ground-motion residuals and 3D borehole examples.
+
+![Known and estimated spatial means: SK, OK, LVM-SK and UK](https://raw.githubusercontent.com/AaronJR474/VarioCorreKrigE/main/Examples/Data/readme_uk_lvm.png)
+
+These methods change the treatment of the spatial **mean**; they do not, by themselves, introduce a non-stationary covariance. Cartesian 3D coordinates use consistent user-supplied units. Geographic 3D coordinates are interpreted as latitude, longitude and depth in kilometres, with the vertical reference specified consistently.
+
+### 12. Indicator Variograms, Indicator Kriging and Sequential Indicator Simulation (new in v3.0.0)
+
+Indicator variables describe categorical classes or threshold exceedance/non-exceedance. The fitting framework retains the familiar `variofit` and `correfit` interfaces, including experimental statistics, pair counts and fitted model curves. For a stationary binary indicator with proportion \(p\), its marginal variance is \(p(1-p)\), rather than one.
+
+```python
+from VarioCorreKrigE.variofit import indicator_transform, indicator_variofit
+from VarioCorreKrigE.correfit import indicator_correfit
+from VarioCorreKrigE.ikrig import (
+    indicator_kriging, fit_indicator_lmc, sequential_indicator_simulation
+)
+```
+
+![Indicator variogram, experimental points, fitted model, and indicator sill](https://raw.githubusercontent.com/AaronJR474/VarioCorreKrigE/main/Examples/Data/readme_indicator_variogram.png)
+
+`indicator_kriging` supports stationary SK, OK and LVM-SK probability estimates with class-specific isotropic or anisotropic covariance models. Users can fit indicators separately or use a **joint categorical LMC**, which respects the indicator zero-sum and marginal covariance constraints. Local probabilities are checked and corrected as needed to be nonnegative and sum to one.
+
+![Independent-indicator and joint-LMC categorical predictions](https://raw.githubusercontent.com/AaronJR474/VarioCorreKrigE/main/Examples/Data/readme_indicator_kriging.png)
+
+`sequential_indicator_simulation` (SIS) generates categorical realizations through a random simulation path, conditioning on both observed and previously simulated categories. Multiple realizations can be used to estimate categorical frequencies and entropy; a larger ensemble stabilizes these summaries but does not make an individual realization more accurate.
+
+![Joint-LMC SIS realization, categorical ensemble and uncertainty](https://raw.githubusercontent.com/AaronJR474/VarioCorreKrigE/main/Examples/Data/readme_indicator_sis.png)
+
+The [indicator variogram notebook](Examples/VarioCorreKrige_indicator_variogram_examples.ipynb) and [indicator kriging/SIS notebook](Examples/VarioCorreKrige_indicator_kriging_sis_examples.ipynb) use a synthetic three-facies example inspired by Geostatistics Lessons. The published facies proportions and reference spatial ranges are retained, but the simulated facies field is **not** a reproduction of the original published realization. The SIS notebook permits users to adjust the prediction and simulation grid resolutions independently.
+
+### 13. Super-Secondary Aggregation and Bayesian Updating (new in v3.0.0)
+
+Multiple collocated secondary variables can be combined into a single standardized super-secondary variable. The aggregation accounts for their correlations with the primary variable and their redundancy with each other. The resulting field can be supplied to the existing collocated-cokriging methods; when a full multivariate LMC is available, it can also be reduced analytically to a valid two-variable LMC.
+
+Bayesian updating provides a complementary approach: it combines a primary-only conditional distribution with information from one or more collocated secondary variables, subject to the appropriate Gaussian and Markov-type assumptions. The secondary input may be a vector, a matrix with one column per secondary variable, or a DataFrame with named secondary variables. It is **not necessary** to construct a super-secondary field before Bayesian updating.
+
+```python
+from VarioCorreKrigE.cckrig import (
+    fit_super_secondary, transform_super_secondary,
+    transform_lmc_super_secondary, bayesian_update
+)
+```
+
+![Multivariate secondary correlations and aggregation weights](https://raw.githubusercontent.com/AaronJR474/VarioCorreKrigE/main/Examples/Data/readme_super_secondary.png)
+
+The [CCK notebook, Section 9](Examples/VarioCorreKrige_cckrig_examples.ipynb) reproduces the published super-secondary numerical example and compares Bayesian updating, SCCK/ICCK, reduced LMC and full multivariate Gaussian conditioning. Aggregation can lose useful spatial information when the secondary variables have different covariance structures. Bayesian updating returns pointwise conditional distributions; it does not by itself define the cross-location covariance needed for spatially coherent simulations.
+
 ## Examples
 
 In the folder [Examples](Examples), there are detailed examples for each of the mentioned functions, including the ability to utilize custom correlation/variogram models not currently within the package. The examples also demonstrate the creation of custom covariance matrices and corresponding pairwise distances for a user-tailored Kriging analysis.
@@ -210,9 +268,12 @@ The public-facing v3.0.0 notebooks are:
 | [Variogram and correlation fitting](Examples/VarioCorreKrige_variofit_correfit_examples.ipynb) | Empirical models, pooling, bootstrapping and likelihood fitting |
 | [Cross-fitting and LMC](Examples/VarioCorreKrige_crossfit_lmcfit_examples.ipynb) | Cross-variograms, cross-correlograms, two- and six-variable LMC |
 | [Anisotropic fitting](Examples/VarioCorreKrige_anisofit_examples.ipynb) | Directional fitting, pooled fields, nested anisotropy, likelihood and 3D rotation |
+| [Indicator variograms and correlograms](Examples/VarioCorreKrige_indicator_variogram_examples.ipynb) | Categorical and threshold indicators, sill constraints and directional fitting |
 | [Simple kriging](Examples/VarioCorreKrige_skrig_example_v1_3.ipynb) | Spatial prediction, custom covariance models and SGS |
 | [Ordinary kriging](Examples/VarioCorreKrige_okrig_example_v1_3.ipynb) | Unknown-mean kriging, custom covariance models and SGS |
-| [Cokriging](Examples/VarioCorreKrige_cckrig_examples.ipynb) | Markov collocated methods, LMC models and benchmark reproduction |
+| [Universal kriging and LVM-SK](Examples/VarioCorreKrige_ukrig_lvm_examples.ipynb) | Known versus fitted trends, polynomial drift, 3D examples and holdout tests |
+| [Cokriging](Examples/VarioCorreKrige_cckrig_examples.ipynb) | Markov collocated methods, multivariate LMC, super-secondary variables, Bayesian updating and benchmark reproduction |
+| [Indicator kriging and SIS](Examples/VarioCorreKrige_indicator_kriging_sis_examples.ipynb) | Isotropic/anisotropic indicator SK, OK, LVM, categorical LMC and SIS |
 | [Conditional MVN simulation](Examples/VarioCorreKrige_cmvns_examples.ipynb) | CMVNS, conditioning by kriging and observation uncertainty |
 | [3D geostatistics](Examples/VarioCorreKrige_3D_examples.ipynb) | Christchurch CPT profiling, 3D kriging and conditional simulation |
 | [Kappa0 mapping](Examples/VarioCorreKrige_Kappa0mapping_example_v1_1.ipynb) | Practical geostatistical mapping application |
@@ -220,11 +281,7 @@ The public-facing v3.0.0 notebooks are:
 
 The example datasets are available from the repository and are not bundled in the minimal PyPI wheel.
 
-_Future versions may be extended to include:_
-- _Universal Kriging_
-- _Bayesian Updating for Combining Conditional Distributions_
-
-The previously planned directional/anisotropic models and LMC fitting toolbox are included in v3.0.0.
+Possible future extensions include more scalable exact-likelihood methods and broader non-stationary covariance representations. Universal kriging, Bayesian updating, directional/anisotropic fitting and LMC estimation are included in v3.0.0.
 
 ## Citation
 

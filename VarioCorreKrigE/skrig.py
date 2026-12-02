@@ -62,6 +62,17 @@ def estimate_mean_gls_from_C(z: np.ndarray, C: np.ndarray) -> float:
         return float(np.mean(z))
     return float((ones @ Ciz) / denom)
 
+def _known_local_means(mean_obs, mean_targets, n, m):
+    """Validate explicit, known local means; do not infer them from test data."""
+    if mean_obs is None or mean_targets is None:
+        raise ValueError("mean='lvm' requires both mean_obs and mean_targets (or use a precomputed mean model).")
+    obs = np.asarray(mean_obs, float).reshape(-1)
+    tar = np.asarray(mean_targets, float).reshape(-1)
+    if obs.shape != (n,) or tar.shape != (m,) or not np.isfinite(obs).all() or not np.isfinite(tar).all():
+        raise ValueError("mean_obs and mean_targets must be finite arrays matching observations and targets.")
+    return obs, tar
+
+
 # Simple Kriging Function: Default
 def simple_kriging(
     values,
@@ -86,6 +97,8 @@ def simple_kriging(
     target_type="new",
     same_observation_indices=None,
     future_error_var=None,
+    mean_obs=None,
+    mean_targets=None,
 ) -> Union[Tuple[np.ndarray, np.ndarray],
            Tuple[np.ndarray, np.ndarray, np.ndarray]]:
 
@@ -128,7 +141,11 @@ def simple_kriging(
         If neither `sigma2` nor `params['c0']`/`params['b']` is provided, a unit
         variance scale is used.
     distance_type : {'euclidean', 'cartesian', 'geographic', 'angular'}
-        Distance metric used to construct pairwise distances.
+        Euclidean/Cartesian inputs may be 1D, 2D or 3D with consistent units.
+        Geographic coordinates use [latitude, longitude] in degrees and may
+        include depth in kilometres as a third column, positive downward from
+        the WGS84 reference ellipsoid. Geographic 3D uses ECEF distances;
+        use projected East/North/Depth for directional anisotropy.
     projection : str, default 'WGS84'
         Ellipsoid name used for geographic distances.
     mean : {'gls', 'zero'} or floating[any], default 'gls'
@@ -136,6 +153,11 @@ def simple_kriging(
         - 'gls'  : estimate the global mean under the current covariance model
         - 'zero' : use 0.0
         - float  : use a fixed numeric mean
+        - 'lvm'  : use known location-varying means supplied as mean_obs and mean_targets.
+    mean_obs, mean_targets : array_like, optional
+        Required for mean='lvm', with lengths n and m. Values are known on
+        the working data scale, not fitted using the held-out targets. The
+        residual covariance model is stationary; only the mean is variable.
     jitter : float, default 1e-10
         Diagonal stabilization factor multiplied by sigma2.
     chunk_cols : int or None, default None
@@ -145,7 +167,7 @@ def simple_kriging(
         If provided, use only the `max_neighbors` nearest conditioning points
         for each target. Neighbor selection is performed with BallTree for all
         supported distance types:
-        - geographic   : haversine ranking on [lat, lon] in radians
+        - geographic   : haversine for 2D, ECEF Euclidean distance for 3D
         - euclidean    : Euclidean ranking
         - cartesian    : Euclidean ranking
         - angular      : Euclidean ranking on unit-circle embedding
@@ -199,6 +221,11 @@ def simple_kriging(
 
     n = z.size
     m = XT.shape[0]
+    lvm = isinstance(mean, str) and mean.lower() == "lvm"
+    if lvm:
+        m_obs, m_tar = _known_local_means(mean_obs, mean_targets, n, m)
+    elif mean_obs is not None or mean_targets is not None:
+        raise ValueError("mean_obs/mean_targets are only used with mean='lvm'.")
 
     from VarioCorreKrigE.krig_utils import _build_kriging_matrices
 
@@ -231,21 +258,23 @@ def simple_kriging(
             future_error_var=future_error_var,
         )
 
-        if isinstance(mean, (int, float)):
+        if lvm:
+            mval = None
+        elif isinstance(mean, (int, float)):
             mval = float(mean)
         elif mean == "zero":
             mval = 0.0
         elif mean == "gls":
             mval = estimate_mean_gls_from_C(z, C_nn)
         else:
-            raise ValueError("mean must be 'gls', 'zero', or a numeric value")
+            raise ValueError("mean must be 'gls', 'zero', 'lvm', or a numeric value")
 
         cF = cho_factor(C_nn, overwrite_a=False, check_finite=False)
         Wt = cho_solve(cF, C_nt, check_finite=False)  # (n, m)
         W  = Wt.T                                     # (m, n)
         sumw = W.sum(axis=1)
 
-        est = W @ z + (1.0 - sumw) * mval
+        est = (m_tar + W @ (z - m_obs)) if lvm else (W @ z + (1.0 - sumw) * mval)
         var = np.clip(target_variance - np.einsum("ij,ij->i", W, C_nt.T), 0.0, None)
 
         return (est, var, W) if return_weights else (est, var)
@@ -304,19 +333,21 @@ def simple_kriging(
             future_error_var=local_future_error,
         )
 
-        if isinstance(mean, (int, float)):
+        if lvm:
+            mval = None
+        elif isinstance(mean, (int, float)):
             mval = float(mean)
         elif mean == "zero":
             mval = 0.0
         elif mean == "gls":
             mval = estimate_mean_gls_from_C(z_loc, C_nn)
         else:
-            raise ValueError("mean must be 'gls', 'zero', or a numeric value")
+            raise ValueError("mean must be 'gls', 'zero', 'lvm', or a numeric value")
 
         cF = cho_factor(C_nn, overwrite_a=False, check_finite=False)
         w = cho_solve(cF, C_nt, check_finite=False).ravel()
 
-        est[j] = w @ z_loc + (1.0 - np.sum(w)) * mval
+        est[j] = (m_tar[j] + w @ (z_loc - m_obs[idx])) if lvm else (w @ z_loc + (1.0 - np.sum(w)) * mval)
         var[j] = np.clip(target_variance[0] - (w @ C_nt[:, 0]), 0.0, None)
 
         if return_weights:
@@ -326,7 +357,8 @@ def simple_kriging(
 
 # Simple Kriging Function: Custom correlation
 def simple_kriging_custom_corr(values, blocks_nn, blocks_nt, custom_kernel, theta,
-                               sigma2=1.0, mean='gls', jitter=1e-10, return_weights=False):
+                               sigma2=1.0, mean='gls', jitter=1e-10, return_weights=False,
+                               mean_obs=None, mean_targets=None):
     """
     Simple kriging using a custom correlation kernel.
 
@@ -351,8 +383,9 @@ def simple_kriging_custom_corr(values, blocks_nn, blocks_nt, custom_kernel, thet
         Parameter vector passed directly to `custom_kernel`.
     sigma2 : float, default 1.0
         Total variance used to scale the correlation model.
-    mean : {'gls', 'zero'} or float, default 'gls'
-        Mean used by simple kriging.
+    mean : {'gls', 'zero', 'lvm'} or float, default 'gls'
+        Mean used by simple kriging. With mean='lvm', also supply known
+        mean_obs and mean_targets on the observation/target working scale.
     jitter : float, default 1e-10
         Small diagonal stabilization factor.
     return_weights : bool, default False
@@ -376,15 +409,23 @@ def simple_kriging_custom_corr(values, blocks_nn, blocks_nt, custom_kernel, thet
     )
     C_nn = 0.5 * (C_nn + C_nn.T)
 
+    lvm = isinstance(mean, str) and mean.lower() == 'lvm'
+    if lvm:
+        m_obs, m_tar = _known_local_means(mean_obs, mean_targets, n, C_nt.shape[1])
+    elif mean_obs is not None or mean_targets is not None:
+        raise ValueError("mean_obs/mean_targets require mean='lvm'.")
+
     # Mean
-    if isinstance(mean, (int, float)):
+    if lvm:
+        mval = None
+    elif isinstance(mean, (int, float)):
         mval = float(mean)
     elif mean == "zero":
         mval = 0.0
     elif mean == "gls":
         mval = estimate_mean_gls_from_C(z, C_nn)
     else:
-        raise ValueError("mean must be 'gls', 'zero', or a numeric value")
+        raise ValueError("mean must be 'gls', 'zero', 'lvm', or a numeric value")
 
     # Solve for weights
     cF = cho_factor(C_nn, overwrite_a=False, check_finite=False)
@@ -392,7 +433,7 @@ def simple_kriging_custom_corr(values, blocks_nn, blocks_nt, custom_kernel, thet
     W  = Wt.T                                     # (m,n)
     sumw = W.sum(axis=1)
     # Est & Var
-    est = W @ z + (1.0 - sumw) * mval
+    est = (m_tar + W @ (z - m_obs)) if lvm else (W @ z + (1.0 - sumw) * mval)
     var = np.clip(sigma2_used - np.einsum("ij,ij->i", W, C_nt.T), 0.0, None)
     return (est, var, W) if return_weights else (est, var)
 
@@ -406,6 +447,8 @@ def simple_kriging_custom_vario(
     mean='gls',
     jitter=1e-10,
     return_weights=False,
+    mean_obs=None,
+    mean_targets=None,
 ):
     """
     Simple kriging using a custom variogram kernel.
@@ -433,8 +476,9 @@ def simple_kriging_custom_vario(
         Partial sill.
     b : float
         Nugget.
-    mean : {'gls', 'zero'} or float, default 'gls'
-        Mean used by simple kriging.
+    mean : {'gls', 'zero', 'lvm'} or float, default 'gls'
+        Mean used by simple kriging. With mean='lvm', also supply known
+        mean_obs and mean_targets on the observation/target working scale.
     jitter : float, default 1e-10
         Small diagonal stabilization factor applied inside the covariance builder.
     return_weights : bool, default False
@@ -456,20 +500,28 @@ def simple_kriging_custom_vario(
     )
     C_nn = 0.5 * (C_nn + C_nn.T)
 
-    if isinstance(mean, (int, float)):
+    lvm = isinstance(mean, str) and mean.lower() == 'lvm'
+    if lvm:
+        m_obs, m_tar = _known_local_means(mean_obs, mean_targets, len(z), C_nt.shape[1])
+    elif mean_obs is not None or mean_targets is not None:
+        raise ValueError("mean_obs/mean_targets require mean='lvm'.")
+
+    if lvm:
+        mval = None
+    elif isinstance(mean, (int, float)):
         mval = float(mean)
     elif mean == "zero":
         mval = 0.0
     elif mean == "gls":
         mval = estimate_mean_gls_from_C(z, C_nn)
     else:
-        raise ValueError("mean must be 'gls', 'zero', or a numeric value")
+        raise ValueError("mean must be 'gls', 'zero', 'lvm', or a numeric value")
 
     cF = cho_factor(C_nn, overwrite_a=False, check_finite=False)
     Wt = cho_solve(cF, C_nt, check_finite=False)
     W = Wt.T
 
-    est = W @ z + (1.0 - W.sum(axis=1)) * mval
+    est = (m_tar + W @ (z - m_obs)) if lvm else (W @ z + (1.0 - W.sum(axis=1)) * mval)
     var = np.clip(sigma2 - np.einsum("ij,ij->i", W, C_nt.T), 0.0, None)
 
     return (est, var, W) if return_weights else (est, var)
@@ -511,6 +563,8 @@ def sgs_simple_kriging(
     obs_error_var=None,
     obs_error_cov=None,
     gaussian_transform=None,
+    mean_obs=None,
+    mean_targets=None,
 ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
     """
     Sequential Gaussian Simulation (SGS) using simple kriging as the local solver.
@@ -537,8 +591,13 @@ def sgs_simple_kriging(
         `params` is then used only to define the structured-versus-nugget split.
     distance_type : {'euclidean', 'cartesian', 'geographic', 'angular'}
         Distance metric used by the local kriging solve.
-    mean : {'gls', 'zero'} or float, default 'zero'
-        Mean passed to the local simple-kriging solve.
+    mean : {'gls', 'zero', 'lvm'} or float, default 'zero'
+        Mean passed to the local simple-kriging solve. For 'lvm' supply the
+        known means at observations and simulation nodes on the Gaussian
+        working scale and set transform='none'.
+    mean_obs, mean_targets : array_like, optional
+        Known local means at conditioning data and all simulation nodes.
+        Each newly simulated node carries its local mean into later solves.
     n_realizations : int, default 1
         Number of independent realizations.
     transform : {'ns', 'none'}, default 'ns'
@@ -598,6 +657,13 @@ def sgs_simple_kriging(
     T = np.asarray(targets, float)
     n, d = X.shape
     m = T.shape[0]
+    lvm = isinstance(mean, str) and mean.lower() == "lvm"
+    if lvm:
+        m_obs, m_tar = _known_local_means(mean_obs, mean_targets, n, m)
+        if transform != "none":
+            raise ValueError("For LVM SGS, use transform='none' and known means on the Gaussian working scale.")
+    elif mean_obs is not None or mean_targets is not None:
+        raise ValueError("mean_obs/mean_targets require mean='lvm'.")
 
     from VarioCorreKrigE.krig_utils import _observation_error_variances
     initial_error = _observation_error_variances(obs_error_var, n)
@@ -635,6 +701,9 @@ def sgs_simple_kriging(
     cX_buf[:n] = X
     cz_buf = np.empty(n + m, float)
     cz_buf[:n] = cond_vals0
+    mean_buf = np.empty(n + m, dtype=float) if lvm else None
+    if lvm:
+        mean_buf[:n] = m_obs
     error_buf = np.zeros(n + m, dtype=float)
     error_buf[:n] = initial_error
     if obs_error_cov is not None:
@@ -683,6 +752,8 @@ def sgs_simple_kriging(
                 sigma2=sigma2,
                 distance_type=distance_type,
                 mean=mean,
+                mean_obs=mean_buf[:ncond] if lvm else None,
+                mean_targets=m_tar[j:j+1] if lvm else None,
                 jitter=jitter,
                 chunk_cols=chunk_cols,
                 max_neighbors=max_neighbors,
@@ -700,6 +771,8 @@ def sgs_simple_kriging(
 
             # append to conditioning set
             cz_buf[ncond] = draw
+            if lvm:
+                mean_buf[ncond] = m_tar[j]
             cX_buf[ncond] = T[j]
             ncond += 1
 

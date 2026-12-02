@@ -14,3 +14,5 @@ from .okrig import (
 )
 
 from .bayes_krig import bayes_krig
+from .ukrig import universal_kriging
+from .ikrig import indicator_kriging, sequential_indicator_simulation, fit_indicator_lmc

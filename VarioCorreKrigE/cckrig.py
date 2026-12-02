@@ -2276,6 +2276,10 @@ def _assemble_lmc_sck_conditioning_matrix(
 
     Notes
     -----
+    Correlated cross-nugget components require unambiguous collocated
+    observation pairings. Repeated same-variable measurements at a shared
+    cross-variable location are rejected if their nugget identities cannot
+    be distinguished.
     This version intentionally avoids caching full distance-block tuples, because
     that cache is a major source of peak-memory blow-up for large problems.
     """
@@ -2303,6 +2307,12 @@ def _assemble_lmc_sck_conditioning_matrix(
     for s, rot_use in zip(structures, rot_list):
         B = _validate_lmc_coregionalization_matrix(s["B"])
         Bsum += B
+
+        if s['model_family'] == 'nugget':
+            # Distinct same-variable replicates cannot all share a correlated
+            # cross-nugget with a single collocated observation.
+            from .lmcfit import _check_cross_nugget_replicates
+            _check_cross_nugget_replicates((Xz, Xy), B)
 
         s_eval = _make_rotated_lmc_structure_eval_spec(
             s,
@@ -8241,3 +8251,422 @@ def fit_lmc_likelihood(*args, **kwargs):
     """
     from .lmcfit import fit_lmc_likelihood as _fit
     return _fit(*args, **kwargs)
+# E4: Secondary information aggregation and pointwise Gaussian updating.
+# These utilities extend the existing cokriging module, not its solvers.
+
+def _secondary_matrix(secondary_variable, *, names=None, n_variables=None):
+    """Return secondary data as (locations, variables), preserving column order."""
+    import pandas as pd
+    if isinstance(secondary_variable, pd.DataFrame):
+        if names is not None:
+            missing = [name for name in names if name not in secondary_variable.columns]
+            if missing:
+                raise ValueError(f'Missing secondary columns: {missing}')
+            arr = secondary_variable.loc[:, list(names)].to_numpy(dtype=float)
+        else:
+            names = list(secondary_variable.columns)
+            arr = secondary_variable.to_numpy(dtype=float)
+    elif isinstance(secondary_variable, (list, tuple)) and secondary_variable and all(
+        isinstance(column, (np.ndarray, pd.Series)) and np.asarray(column).ndim == 1
+        for column in secondary_variable
+    ):
+        arr = np.column_stack(secondary_variable).astype(float)
+    else:
+        arr = np.asarray(secondary_variable, dtype=float)
+        if arr.ndim == 1:
+            arr = arr[:, None]
+    if arr.ndim != 2 or not arr.shape[0] or not arr.shape[1]:
+        raise ValueError('secondary_variable must have shape (locations, variables).')
+    if n_variables is not None and arr.shape[1] != n_variables:
+        raise ValueError(f'Expected {n_variables} secondary columns; found {arr.shape[1]}.')
+    if not np.all(np.isfinite(arr)):
+        raise ValueError('Secondary values must be finite; align and handle missing data first.')
+    return arr, None if names is None else list(names)
+
+
+def fit_super_secondary(
+    primary_values=None,
+    secondary_variable=None,
+    *,
+    correlation_matrix=None,
+    cross_correlations=None,
+    secondary_reference=None,
+    secondary_means=None,
+    secondary_stds=None,
+    primary_mean=None,
+    primary_std=None,
+    secondary_names=None,
+    regularization=0.0,
+):
+    """Fit a standardized linear combination of collocated secondary variables.
+
+    Parameters
+    ----------
+    primary_values : array_like, optional
+        Primary calibration values at the same locations and in the same row
+        order as ``secondary_variable``. Required unless both correlation
+        arrays are provided. Calibration uses all supplied paired records.
+    secondary_variable : DataFrame or array_like, optional
+        Collocated secondary data, shape ``(n_locations, n_variables)``.
+        A one-dimensional array represents a single variable. A list of 1D
+        arrays is interpreted as columns. DataFrame column names are retained.
+    correlation_matrix : (p,p) array_like, optional
+        Correlation matrix of secondary variables. If omitted, estimate from
+        ``secondary_reference`` (when supplied) or the collocated data.
+    cross_correlations : (p,) array_like, optional
+        Correlations between the standardized primary and each secondary.
+        If omitted, estimate from paired primary/secondary observations.
+    secondary_reference : DataFrame or array_like, optional
+        Larger secondary-only dataset used to estimate secondary moments and
+        the secondary correlation matrix. It does not replace the collocated
+        data needed to estimate primary-secondary correlations.
+    secondary_means, secondary_stds : array_like, optional
+        Calibration moments for applying the resulting transformation. If
+        omitted, estimated from the secondary reference or paired data;
+        default to zero and one when no secondary measurements are provided.
+    primary_mean, primary_std : float, optional
+        Calibration moments for the primary variable. Estimated from paired
+        data when available, otherwise default to zero and one. Used only for
+        interpreting primary predictions and transforming LMC covariances.
+    secondary_names : sequence of str, optional
+        Names of the secondary variables for ndarray inputs. DataFrame names
+        are inferred and checked when transforming new observations.
+    regularization : float, default 0
+        Optional shrinkage toward identity for a poorly conditioned
+        secondary correlation matrix: ``(1-a) R + a I`` with ``0<=a<1``.
+        The resulting complete primary-secondary correlation matrix must
+        remain positive semidefinite. No regularization is applied silently.
+
+    Returns
+    -------
+    dict
+        Fitted weights, correlation matrices, calibration moments, explained
+        marginal variance (``rho**2``), conditional variance and diagnostics.
+        Pass the dictionary to ``transform_super_secondary`` or
+        ``bayesian_update``. No secondary field is constructed automatically.
+
+    Notes
+    -----
+    This is a collocated linear aggregation, not a spatial LMC fit. All
+    correlations are Pearson correlations on the supplied modelling scale.
+    For a Gaussian interpretation, normally transform the variables to their
+    Gaussian working scales before calibration. Secondary variables must be
+    aligned by row; the function does not interpolate or realign them.
+
+    The complete joint correlation matrix must be positive semidefinite.
+    Collinear secondary variables require explicit regularization or removal.
+    An uninformative combination has rho=0 and cannot be standardized.
+
+    Based on Yang and Deutsch (2019), 'Aggregating Variables into a Super
+    Secondary Variable', Geostatistics Lessons.
+    """
+    import pandas as pd
+
+    y = None if primary_values is None else np.asarray(primary_values, dtype=float).reshape(-1)
+    if y is not None and (len(y) < 3 or not np.all(np.isfinite(y))):
+        raise ValueError('primary_values must contain at least three finite observations.')
+    x = None
+    names = list(secondary_names) if secondary_names is not None else None
+    if secondary_variable is not None:
+        x, inferred = _secondary_matrix(secondary_variable, names=names)
+        if names is None:
+            names = inferred
+    if (x is not None and y is not None) and len(x) != len(y):
+        raise ValueError('primary_values and secondary_variable must have matching rows.')
+    reference = None
+    if secondary_reference is not None:
+        reference, inferred = _secondary_matrix(secondary_reference, names=names,
+                                                n_variables=None if x is None else x.shape[1])
+        if names is None:
+            names = inferred
+    if x is None and reference is None and (correlation_matrix is None or cross_correlations is None):
+        raise ValueError('Provide collocated data or both correlation_matrix and cross_correlations.')
+
+    if x is not None:
+        p = x.shape[1]
+    elif reference is not None:
+        p = reference.shape[1]
+    else:
+        p = np.asarray(cross_correlations).size
+    if p < 1:
+        raise ValueError('At least one secondary variable is required.')
+    if names is not None and len(names) != p:
+        raise ValueError('secondary_names length must equal the number of secondary variables.')
+
+    source = reference if reference is not None else x
+    if (secondary_means is None) != (secondary_stds is None):
+        raise ValueError('Supply both secondary_means and secondary_stds or neither.')
+    if secondary_means is None:
+        xm = np.zeros(p) if source is None else source.mean(axis=0)
+        xs = np.ones(p) if source is None else source.std(axis=0, ddof=1)
+    else:
+        xm = np.asarray(secondary_means, float).reshape(-1)
+        xs = np.asarray(secondary_stds, float).reshape(-1)
+    if xm.shape != (p,) or xs.shape != (p,) or not np.all(np.isfinite(xm)) or not np.all(np.isfinite(xs)) or np.any(xs <= 0):
+        raise ValueError('Secondary means and standard deviations must be finite length-p vectors; standard deviations must be positive.')
+    ym = float(y.mean()) if primary_mean is None and y is not None else float(0 if primary_mean is None else primary_mean)
+    ys = float(y.std(ddof=1)) if primary_std is None and y is not None else float(1 if primary_std is None else primary_std)
+    if not np.isfinite(ym) or not np.isfinite(ys) or ys <= 0:
+        raise ValueError('The primary mean must be finite and primary_std positive.')
+
+    if correlation_matrix is None:
+        if source is None or len(source) < 3:
+            raise ValueError('Secondary measurements are needed to estimate the secondary correlation matrix.')
+        R = np.corrcoef(source, rowvar=False) if p > 1 else np.ones((1, 1))
+    else:
+        R = np.asarray(correlation_matrix, float)
+    if R.shape != (p, p) or not np.all(np.isfinite(R)):
+        raise ValueError('correlation_matrix must be finite with shape (p,p).')
+    if not np.allclose(R, R.T, atol=1e-9) or not np.allclose(np.diag(R), 1., atol=1e-8):
+        raise ValueError('correlation_matrix must be symmetric with unit diagonal.')
+    R = .5*(R+R.T)
+
+    if cross_correlations is None:
+        if y is None or x is None:
+            raise ValueError('Paired observations or explicit cross_correlations are required.')
+        if np.any(x.std(axis=0, ddof=1) == 0):
+            raise ValueError('A paired secondary variable has zero standard deviation.')
+        r = np.array([np.corrcoef(y, x[:, j])[0, 1] for j in range(p)])
+    else:
+        r = np.asarray(cross_correlations, float).reshape(-1)
+    if r.shape != (p,) or not np.all(np.isfinite(r)) or np.any(np.abs(r) > 1 + 1e-10):
+        raise ValueError('cross_correlations must have p finite values in [-1,1].')
+
+    alpha=float(regularization)
+    if not 0 <= alpha < 1:
+        raise ValueError('regularization must lie in [0,1).')
+    R = (1-alpha)*R + alpha*np.eye(p)
+    ev = np.linalg.eigvalsh(R)
+    if np.min(ev) <= 1e-12:
+        raise ValueError('Secondary correlation matrix is singular or nearly singular; supply regularization or remove redundant columns.')
+    total = np.block([[np.ones((1,1)), r[None,:]], [r[:,None], R]])
+    if np.linalg.eigvalsh(total).min() < -1e-8:
+        raise ValueError('Primary-secondary correlation matrix is not positive semidefinite; check data support and regularization.')
+    # Solve rather than explicitly invert R.
+    from scipy.linalg import solve
+    mu = solve(R, r, assume_a='pos', check_finite=False)
+    explained = float(r @ mu)
+    if explained < -1e-9 or explained > 1+1e-8:
+        raise ValueError('Collocated correlation model implies an invalid conditional variance.')
+    explained = float(np.clip(explained, 0., 1.))
+    rho = float(np.sqrt(explained))
+    return dict(weights=mu, rho=rho, explained_variance=explained,
+                conditional_variance=float(1-explained),
+                secondary_correlation=R, cross_correlations=r,
+                secondary_means=xm, secondary_stds=xs,
+                primary_mean=ym, primary_std=ys,
+                secondary_names=names, regularization=alpha,
+                condition_number=float(np.linalg.cond(R)),
+                n_calibration=None if y is None else len(y),
+                n_secondary_reference=None if reference is None else len(reference))
+
+
+def transform_super_secondary(secondary_variable, model):
+    """Apply fitted super-secondary weights to measurements at new locations.
+
+    Parameters
+    ----------
+    secondary_variable : DataFrame, (n,p) array, 1D array, or list of 1D arrays
+        One row per location and one column per secondary variable. For a
+        DataFrame, columns are reordered using the names stored during fitting.
+        For an ndarray, use the same column order as the calibration data.
+    model : dict
+        Model returned by ``fit_super_secondary``.
+
+    Returns
+    -------
+    (n,) ndarray
+        Unit-variance super-secondary variable on the calibration scale.
+        This variable is the best *collocated linear* summary for the primary
+        under the fitted Gaussian correlation model.
+
+    Raises
+    ------
+    ValueError
+        If the fitted correlation rho is zero. A zero-variance combination
+        cannot be standardized.
+    """
+    p=len(model['weights'])
+    X,_ = _secondary_matrix(secondary_variable, names=model.get('secondary_names'),
+                            n_variables=p)
+    if model['rho'] <= 1e-12:
+        raise ValueError('Super-secondary correlation is zero; no informative standardized combination exists.')
+    standardized = (X - model['secondary_means']) / model['secondary_stds']
+    return (standardized @ model['weights'])/model['rho']
+
+
+def bayesian_update(
+    primary_mean,
+    primary_variance,
+    secondary_variable,
+    *,
+    secondary_model=None,
+    correlation_matrix=None,
+    cross_correlations=None,
+    secondary_means=None,
+    secondary_stds=None,
+    primary_prior_mean=0.,
+    primary_prior_std=1.,
+):
+    """Update primary-only Gaussian kriging with collocated secondary data.
+
+    Parameters
+    ----------
+    primary_mean, primary_variance : scalar or (n,) array_like
+        Primary-only SK conditional means and **variances** at target sites.
+        Values must be in the same primary units as the calibration model.
+        Ordinary and universal kriging variances must not be substituted
+        without checking the required shared Gaussian-prior assumptions.
+    secondary_variable : DataFrame or array_like
+        Secondary values at the **target locations**, in the same row order
+        as the primary SK estimates. Shape (n,p); 1D for one secondary.
+    secondary_model : dict, optional
+        Output of ``fit_super_secondary``. Supplies correlations and the
+        calibration means and standard deviations. A super-secondary field
+        need not be computed or stored first.
+    correlation_matrix, cross_correlations : arrays, optional
+        Alternative to ``secondary_model``. Secondary correlation (p,p) and
+        primary-secondary correlations (p,). Inputs are assumed standardized
+        unless means and standard deviations are also supplied.
+    secondary_means, secondary_stds : (p,) array_like, optional
+        Secondary calibration moments when correlation arrays are given
+        directly. Supply both or neither.
+    primary_prior_mean, primary_prior_std : float, optional
+        Marginal mean and standard deviation of the primary variable when
+        specifying correlations directly (defaults 0 and 1). When using
+        ``secondary_model``, its stored primary calibration moments are used.
+
+    Returns
+    -------
+    updated_mean, updated_variance : (n,) ndarrays
+        Pointwise Gaussian conditional estimates on the primary input scale.
+        This routine does **not** calculate a joint spatial posterior
+        covariance and must not be used alone for coherent field simulation.
+
+    Notes
+    -----
+    The update assumes (i) a joint Gaussian working model and (ii) conditional
+    independence of the primary observations and collocated secondary data
+    given the primary target value (the Markov screening assumption). It
+    corrects for their shared marginal prior; multiplying two conditional
+    Gaussian densities without this correction double-counts that prior.
+    The primary-only SK distribution must not already include these secondary
+    data through an LVM or LMC fit. The returned variance treats the fitted
+    correlation and standardization parameters as fixed.
+
+    See Zhang, Erten and Deutsch (2020), 'Bayesian Updating for Combining
+    Conditional Distributions', Geostatistics Lessons.
+    """
+    if secondary_model is not None:
+        if correlation_matrix is not None or cross_correlations is not None or secondary_means is not None or secondary_stds is not None:
+            raise ValueError('Supply secondary_model or explicit correlation and calibration inputs, not both.')
+        model=secondary_model
+    else:
+        if correlation_matrix is None or cross_correlations is None:
+            raise ValueError('Supply secondary_model or both correlation_matrix and cross_correlations.')
+        model=fit_super_secondary(correlation_matrix=correlation_matrix,
+            cross_correlations=cross_correlations,
+            secondary_means=secondary_means, secondary_stds=secondary_stds,
+            primary_mean=primary_prior_mean, primary_std=primary_prior_std)
+    x,_=_secondary_matrix(secondary_variable,names=model.get('secondary_names'),
+                          n_variables=len(model['weights']))
+    n=len(x)
+    m1=np.broadcast_to(np.asarray(primary_mean,float), (n,))
+    v1=np.broadcast_to(np.asarray(primary_variance,float), (n,))
+    if not np.all(np.isfinite(m1)) or not np.all(np.isfinite(v1)) or np.any(v1 < 0):
+        raise ValueError('Primary conditional means must be finite and variances nonnegative.')
+    mu0=float(model['primary_mean']); sd0=float(model['primary_std'])
+    if sd0 <= 0:
+        raise ValueError('Primary marginal standard deviation must be positive.')
+    y1=(m1-mu0)/sd0
+    u1=v1/sd0**2
+    if np.any(u1 > 1+1e-8):
+        raise ValueError('Primary conditional variance exceeds marginal variance; check SK variance scale and conditioning assumptions.')
+    u1=np.clip(u1,0.,1.)
+    x_std=(x-model['secondary_means'])/model['secondary_stds']
+    m2=x_std @ model['weights']
+    u2=float(model['conditional_variance'])
+    # Numerically stable natural-parameter update for a standard Gaussian prior.
+    # Handle exact conditioning as a limiting case without division by zero.
+    if u2 <= 1e-12:
+        hard = u1 <= 1e-12
+        if np.any(hard & (np.abs(y1 - m2) > 1e-7)):
+            raise ValueError('The primary and secondary models give inconsistent deterministic values.')
+        updated=np.where(hard,y1,m2)
+        uv=np.zeros(n)
+    else:
+        denom=u1+u2-u1*u2
+        updated=np.where(u1<=1e-12, y1, (u2*y1+u1*m2)/np.maximum(denom,1e-300))
+        uv=np.where(u1<=1e-12, 0., u1*u2/np.maximum(denom,1e-300))
+    return mu0+sd0*updated, sd0**2*np.maximum(uv,0.)
+
+
+def transform_lmc_super_secondary(structures, model, *, primary_index=0,
+                                   secondary_indices=None, standardize_primary=False):
+    """Reduce a multivariate LMC to the primary and fitted super secondary.
+
+    Parameters
+    ----------
+    structures : sequence of dict
+        Original multivariate LMC structures. Each must contain a symmetric
+        PSD coregionalization matrix ``B`` with the same variable ordering.
+    model : dict
+        Output of ``fit_super_secondary``. Its calibration standard deviations
+        must be expressed in the same units as the original LMC fields.
+    primary_index : int, default 0
+        Index of the primary variable in the original LMC.
+    secondary_indices : sequence of int, optional
+        Original LMC indices for the secondary variables, in the same order
+        as ``model['weights']``. Defaults to all variables except the primary.
+    standardize_primary : bool, default False
+        If False, preserve the primary in original units and standardize only
+        the super secondary. If True, standardize the primary as well.
+
+    Returns
+    -------
+    list[dict]
+        Two-variable LMC structures usable with ``simple_cokriging`` and
+        ``ordinary_cokriging`` using ``covariance_mode='lmc'``. Each reduced
+        coregionalization matrix is obtained by congruence, T B T.T, and is
+        therefore PSD. The nugget/spatial kernel definitions are unchanged.
+
+    Notes
+    -----
+    Apply ``transform_super_secondary`` to all secondary measurements passed
+    to cokriging. The primary observations should also be standardized if
+    ``standardize_primary=True``. An LMC fitted in standardized units should
+    be used with calibration standard deviations equal to one.
+    """
+    from copy import deepcopy
+    items=list(structures)
+    if not items:
+        raise ValueError('At least one LMC structure is required.')
+    n=np.asarray(items[0]['B']).shape[0]
+    if secondary_indices is None:
+        secondary_indices=[i for i in range(n) if i != primary_index]
+    indices=list(secondary_indices)
+    p=len(model['weights'])
+    if len(indices)!=p or any(not isinstance(i,(int,np.integer)) for i in indices):
+        raise ValueError('secondary_indices must provide one distinct index per fitted secondary variable.')
+    if len(set(indices+[primary_index]))!=p+1 or min(indices+[primary_index])<0 or max(indices+[primary_index])>=n:
+        raise ValueError('Invalid or overlapping primary/secondary LMC indices.')
+    if model['rho'] <= 1e-12:
+        raise ValueError('Cannot transform LMC using an uninformative super secondary.')
+    T=np.zeros((2,n))
+    T[0,primary_index]=1./model['primary_std'] if standardize_primary else 1.
+    T[1,indices]=model['weights']/(model['rho']*model['secondary_stds'])
+    reduced=[]
+    for structure in items:
+        B=np.asarray(structure['B'],float)
+        if B.shape!=(n,n) or not np.all(np.isfinite(B)) or not np.allclose(B,B.T,atol=1e-9):
+            raise ValueError('Every LMC coregionalization matrix must be finite, symmetric and have the same dimensions.')
+        if np.linalg.eigvalsh(B).min() < -1e-9:
+            raise ValueError('Original LMC coregionalization matrices must be positive semidefinite.')
+        new=deepcopy(structure)
+        new['B']=.5*((T@B@T.T)+(T@B@T.T).T)
+        if new.get('model_type')=='nugget':
+            new.setdefault('model_family','nugget')
+        else:
+            new.setdefault('model_family','variogram')
+        reduced.append(new)
+    return reduced

@@ -4,7 +4,7 @@ Utilities for kriging
 
 from typing import Dict, Optional, Sequence, Tuple
 import numpy as np
-from pyproj import Geod
+from pyproj import Geod, Transformer
 from sklearn.neighbors import BallTree
 
 from VarioCorreKrigE.variofit import VARIOGRAM_MODELS
@@ -130,6 +130,28 @@ def geodesic_pairwise(X_src, X_dst, *, ellps="WGS84", return_az=False, chunk_col
     D_km = D_m / 1000.0
     return (D_km, (fwd, back)) if return_az else (D_km, None)
 
+def _geographic_xyz_km(locations, *, projection="WGS84"):
+    """Map [latitude, longitude, depth_km] to WGS84 geocentric XYZ in km.
+
+    Depth is positive downward relative to the WGS84 ellipsoid (not local ground
+    level). The 3-D Euclidean chord metric is an exact Euclidean embedding and
+    therefore preserves validity of Euclidean positive-definite covariance kernels.
+    For local shallow geotechnical models use projected East/North/Depth with a
+    common vertical datum instead.
+    """
+    X = np.asarray(locations, dtype=float)
+    if X.ndim != 2 or X.shape[1] != 3 or not np.isfinite(X).all():
+        raise ValueError("3D geographic coordinates must have shape (n,3) with finite [lat,lon,depth_km].")
+    if np.any(np.abs(X[:, 0]) > 90) or np.any(np.abs(X[:, 1]) > 180):
+        raise ValueError("Geographic lat/lon coordinates are outside [-90,90]/[-180,180].")
+    if str(projection).upper() != "WGS84":
+        raise ValueError("3D geographic conversion currently supports projection='WGS84' only; use projected coordinates otherwise.")
+    xyz = Transformer.from_crs("EPSG:4979", "EPSG:4978", always_xy=True).transform(
+        X[:, 1], X[:, 0], -X[:, 2] * 1000.0
+    )
+    return np.column_stack(xyz) / 1000.0
+
+
 def pairwise_distances(
     coords: np.ndarray,
     targets: np.ndarray,
@@ -145,8 +167,8 @@ def pairwise_distances(
     ----------
     coords : (n,d) float array
         Observation locations.
-        - 'geographic': columns [lat, lon] in degrees (WGS84 etc.).
-        - 'euclidean'/'cartesian': linear coordinates (units arbitrary).
+        - 'geographic': [lat, lon] degrees or [lat, lon, depth_km], depth positive down.
+        - 'euclidean'/'cartesian': 1D, 2D or 3D coordinates with consistent linear units.
         - 'angular': 1D angles in degrees, shape (n,) or (n,1).
           Internally these are converted to radians for circular separation
           calculations, and the returned angular distances are in degrees.
@@ -179,6 +201,12 @@ def pairwise_distances(
         return int(chunk_cols)
 
     if distance_type == "geographic":
+        if X.ndim != 2 or XT.ndim != 2 or X.shape[1] != XT.shape[1] or X.shape[1] not in (2,3):
+            raise ValueError("Geographic arrays must both have 2 or 3 columns: [lat,lon,(depth_km)].")
+        if X.shape[1] == 3:
+            return pairwise_distances(_geographic_xyz_km(X, projection=projection),
+                                      _geographic_xyz_km(XT, projection=projection),
+                                      distance_type="euclidean", chunk_cols=chunk_cols)
         D_nn, _ = geodesic_pairwise(X, X, ellps=projection, return_az=False, chunk_cols=_cc(n))
         D_nt, _ = geodesic_pairwise(X, XT, ellps=projection, return_az=False, chunk_cols=_cc(m))
         return D_nn, D_nt
@@ -203,8 +231,10 @@ def pairwise_distances(
         return D_nn, D_nt
 
     elif distance_type == "cartesian":
-        if X.shape[1] != 2 or XT.shape[1] != 2:
-            raise ValueError("For distance_type='cartesian', coords and targets must have shape (n,2) and (m,2).")
+        if X.ndim != 2 or XT.ndim != 2 or X.shape[1] != XT.shape[1] or X.shape[1] not in (1, 2, 3):
+            raise ValueError("Cartesian coords and targets must have 1, 2 or 3 matching columns, with consistent units.")
+        if X.shape[1] != 2:
+            return pairwise_distances(X, XT, distance_type="euclidean", chunk_cols=chunk_cols)
 
         x, y = X[:, 0], X[:, 1]
         xT, yT = XT[:, 0], XT[:, 1]
@@ -366,8 +396,8 @@ def _prepare_balltree_coordinates(
     Notes
     -----
     - geographic:
-        Input is assumed to be [lat, lon] in degrees. BallTree(haversine)
-        expects radians, so this helper converts to radians.
+        Inputs [lat,lon] use haversine angles in radians. [lat,lon,depth_km]
+        use a Euclidean WGS84 geocentric embedding (kilometres).
     - euclidean / cartesian:
         Coordinates are passed through unchanged and queried with Euclidean distance.
     - angular:
@@ -379,11 +409,10 @@ def _prepare_balltree_coordinates(
     X = np.asarray(X, float)
 
     if distance_type == "geographic":
-        if X.ndim != 2 or X.shape[1] != 2:
-            raise ValueError(
-                "For distance_type='geographic', coordinates must have shape (n, 2) "
-                "with columns [lat, lon] in degrees."
-            )
+        if X.ndim != 2 or X.shape[1] not in (2, 3):
+            raise ValueError("Geographic coordinates must have columns [lat,lon] or [lat,lon,depth_km].")
+        if X.shape[1] == 3:
+            return _geographic_xyz_km(X), "euclidean"
         return np.deg2rad(X), "haversine"
 
     elif distance_type in ("euclidean", "cartesian"):

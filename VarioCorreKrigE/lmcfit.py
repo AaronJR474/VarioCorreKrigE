@@ -902,16 +902,52 @@ def plot_lmc_fit(structures, *, max_lag, directions=None, components=None,
     return fig,axes
 
 
+
+def _check_cross_nugget_replicates(coord_arrays, B, groups=None, *, tolerance=1e-12):
+    """Reject ambiguous cross-nugget couplings of repeated observations.
+
+    A correlated nugget may couple different variables at the same observation
+    site. When one variable has multiple *independent* replicates there,
+    correlating every replicate with a single observation of another variable
+    can produce an indefinite covariance even if B is PSD. Without explicit
+    replicate identities there is no unique valid cross-variable pairing.
+    Independent groups are checked separately.
+    """
+    matrix = np.asarray(B, float)
+    if not np.any(np.abs(matrix - np.diag(np.diag(matrix))) > tolerance):
+        return
+    counts = {}
+    for i, locations in enumerate(coord_arrays):
+        g = None if groups is None else groups[i]
+        for j, loc in enumerate(locations):
+            key = (None if g is None else str(g[j]), tuple(np.asarray(loc).tolist()))
+            entry = counts.setdefault(key, np.zeros(len(coord_arrays), dtype=int))
+            entry[i] += 1
+    for entry in counts.values():
+        for i in np.flatnonzero(entry > 1):
+            if any(entry[j] > 0 and abs(matrix[i,j]) > tolerance
+                   for j in range(len(entry)) if j != i):
+                raise ValueError(
+                    'Ambiguous cross-nugget covariance: repeated independent '
+                    'observations of a variable share a location with another '
+                    'variable. Correlating all replicas is not a valid LMC '
+                    'nugget model. Aggregate duplicates or supply a covariance '
+                    'model with zero cross-nugget at those sites.'
+                )
+
+
 def lmc_observation_covariance(fields, structures, *, include_observation_error=True,
                                max_observations=2000):
     """Assemble an exact covariance on unequal multivariate observation supports.
 
-    Reuses the Stage C/D PSD LMC kernels and explicit observed variable labels.
+    Uses the fitted PSD LMC kernels and explicit observed variable labels.
     Nugget cross-covariance at collocated *different* variables is allowed when
     the corresponding nugget B off-diagonal is nonzero. For repeated, distinct
     observations of the SAME variable at identical coordinates the nugget
-    remains independent (diagonal only). Independent measurement error is also
-    added only to diagonal entries. No arbitrary covariance clipping.
+    remains independent (diagonal only). Correlated cross-nuggets with ambiguous
+    replicate pairings are rejected rather than assembling an indefinite
+    covariance matrix. Independent measurement error is added only to the
+    diagonal. No arbitrary covariance clipping.
     """
     from .anisofit import _structural_correlation, principal_frame, _check_params
     fs=list(fields)
@@ -944,6 +980,7 @@ def lmc_observation_covariance(fields, structures, *, include_observation_error=
         if B.shape!=(len(fs),len(fs)) or not np.allclose(B,B.T,atol=1e-9) or np.linalg.eigvalsh(B).min()<-1e-8:
             raise ValueError('LMC coregionalization B must be PSD with correct shape.')
         if s['model_type']=='nugget':
+            _check_cross_nugget_replicates(xlist, B, groups if has_groups else None)
             unit=(np.all(offs==0,axis=-1) &
                   ((labels[:,None]!=labels[None,:]) | np.eye(n,dtype=bool))).astype(float)
         else:

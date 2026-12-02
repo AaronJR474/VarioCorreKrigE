@@ -4535,3 +4535,54 @@ def symmetric_cross_covariance(coordinates, values_primary, values_secondary, *,
     keep=cnt>=min_pairs
     return pd.DataFrame({'h_lag':h[keep], 'n_pairs':cnt[keep],
                          'cross_covariance':sums[keep]/cnt[keep]})
+
+
+# -----------------------------------------------------------------------------
+# Indicator correlograms (E2): keep the established correlation fit and plots
+# -----------------------------------------------------------------------------
+def indicator_correfit(values, coordinates, *, category=None, threshold=None,
+                      threshold_operator='le', weights=None, **corr_kwargs):
+    """Estimate a binary indicator correlogram with the existing ``correfit``.
+
+    Specify exactly one category or threshold (``<=`` or ``>``). The original
+    Pearson estimator, covariance models, two-panel figure and six-value
+    return structure are preserved. The binary proportion and natural sill
+    ``p*(1-p)`` are attached to ``params['indicator']``.
+
+    The reported lagwise *Pearson* statistic uses pair-specific sample moments
+    and need not equal ``1 - gamma(h)/[p*(1-p)]`` computed from Matheron's
+    experimental indicator variogram. These differ in finite samples.
+    Uncentred and rank-based estimators are not used in this indicator helper.
+    Gaussian ML/REML/composite are deliberately excluded: Bernoulli indicators
+    require a binary-response likelihood, not an ordinary Gaussian likelihood.
+    """
+    if (category is None) == (threshold is None):
+        raise ValueError('Provide exactly one of category or threshold.')
+    from .variofit import indicator_transform
+    request = ({'categories': [category]} if category is not None
+               else {'thresholds': [threshold], 'threshold_operator': threshold_operator})
+    coords = np.asarray(coordinates, dtype=float)
+    if coords.ndim != 2 or coords.shape[0] != len(values):
+        raise ValueError('Coordinate and indicator lengths must match.')
+    coord_good = np.isfinite(coords).all(axis=1)
+    values_valid = np.asarray(values)[coord_good]
+    weights_valid = None if weights is None else np.asarray(weights)[coord_good]
+    indicators, metadata = indicator_transform(values_valid, weights=weights_valid, **request)
+    info = metadata.iloc[0].to_dict()
+    if info['sill'] <= 0:
+        raise ValueError('Cannot estimate a correlogram for a constant indicator.')
+    y = indicators.iloc[:, 0].to_numpy(float)
+    coords = coords[coord_good]
+    good = np.isfinite(y)
+    options = dict(corr_kwargs)
+    if options.get('fit_method') not in (None, 'ols', 'wls'):
+        raise ValueError('Gaussian likelihood is not an exact indicator likelihood.')
+    if options.get('correlation_type', 'pearsonr') != 'pearsonr':
+        raise ValueError('Indicator correlograms use centred Pearson correlation.')
+    options.setdefault('correlation_type', 'pearsonr')
+    options.setdefault('model_type', 'exponential')
+    options.setdefault('weight_fn', None)
+    options.setdefault('weight_params', None)
+    result = list(correfit(y[good], coords[good], **options))
+    result[3]['indicator'] = info
+    return tuple(result)

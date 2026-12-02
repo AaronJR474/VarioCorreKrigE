@@ -5441,3 +5441,315 @@ def variofitdirect(
         horizontal_bandwidth=horizontal_bandwidth,
         vertical_bandwidth=vertical_bandwidth,
     )
+
+
+# -----------------------------------------------------------------------------
+# Indicator geostatistics (E2): binary transforms and variance-constrained fits
+# -----------------------------------------------------------------------------
+def indicator_transform(values, *, categories=None, thresholds=None,
+                        threshold_operator='le', weights=None, normalize=False):
+    """Prepare categorical or threshold indicators without changing spatial support.
+
+    Exactly one of ``categories`` and ``thresholds`` must be supplied.
+    Categorical indicators encode 1 for membership and 0 otherwise. Threshold
+    indicators use ``Z <= t`` (``threshold_operator='le'``), or ``Z > t``
+    (``'gt'``). Missing source observations remain NaN, not zero.
+
+    Parameters
+    ----------
+    values : one-dimensional array-like
+        Original categorical or continuous measurements.
+    categories : sequence, optional
+        Labels for mutually exclusive categories. Explicit labels prevent a
+        continuous variable from accidentally yielding thousands of classes.
+    thresholds : sequence of finite numbers, optional
+        Thresholds defining a sequence of indicator CDF/exceedance ordinates.
+    threshold_operator : {'le', 'gt'}, default 'le'
+        Non-strict lower-tail CDF, or strict upper-tail exceedance.
+    weights : array-like, optional
+        Nonnegative declustering weights for estimating the marginal
+        proportions. Values at missing observations are ignored.
+    normalize : bool, default False
+        If True, return (I-p)/sqrt(p*(1-p)) rather than original 0/1. This
+        yields theoretical sill one for a stationary standardized indicator,
+        *not* the physical Bernoulli sill p*(1-p).
+
+    Returns
+    -------
+    indicators : pandas.DataFrame
+        One column per requested category/threshold, row-aligned to ``values``.
+    metadata : pandas.DataFrame
+        Label, category/threshold, n_valid, n_one, proportion, indicator sill,
+        and normalized-status. Useful for model interpretation and IK/SIS.
+
+    Notes
+    -----
+    A constant indicator (p=0 or p=1) is returned in the raw 0/1 mode; it
+    cannot be normalized and cannot constrain a spatial covariance model.
+    A stationary Bernoulli indicator has marginal variance p*(1-p). The
+    Gaussian ML likelihood is *not* an exact Bernoulli likelihood; E2 uses
+    the experimental semivariogram and OLS/WLS for indicator fitting.
+    """
+    if (categories is None) == (thresholds is None):
+        raise ValueError('Provide exactly one of categories or thresholds.')
+    raw = np.asarray(values, dtype=object)
+    if raw.ndim != 1 or raw.size == 0:
+        raise ValueError('values must be a nonempty one-dimensional array.')
+    arr = raw.ravel()
+    if arr.ndim != 1 or arr.size == 0:
+        raise ValueError('values must be a nonempty one-dimensional array.')
+    good = pd.notna(arr)
+    if not np.any(good):
+        raise ValueError('No finite/nonmissing observations available.')
+    if weights is None:
+        w = np.ones(arr.size, dtype=float)
+    else:
+        w = np.asarray(weights, dtype=float).ravel()
+        if w.size != arr.size or not np.isfinite(w).all() or np.any(w < 0):
+            raise ValueError('weights must be nonnegative, finite and match values.')
+    if w[good].sum() <= 0:
+        raise ValueError('Declustering weights sum to zero on nonmissing data.')
+    if categories is not None:
+        requested = list(categories)
+        if not requested or pd.isna(requested).any():
+            raise ValueError('categories must be a nonempty set of nonmissing labels.')
+        if not pd.Index(requested).is_unique:
+            raise ValueError('Duplicate category labels are not allowed.')
+        mode = 'categorical'
+    else:
+        requested = list(thresholds)
+        if not requested or not np.all(np.isfinite(np.asarray(requested, dtype=float))):
+            raise ValueError('thresholds must be nonempty and finite.')
+        if len(set(map(float, requested))) != len(requested):
+            raise ValueError('Duplicate thresholds are not allowed.')
+        if threshold_operator not in ('le', 'gt'):
+            raise ValueError("threshold_operator must be 'le' or 'gt'.")
+        mode = 'threshold'
+        try:
+            numeric = np.asarray(arr[good], dtype=float)
+        except (TypeError, ValueError) as e:
+            raise ValueError('Threshold indicators require numeric values.') from e
+        if not np.isfinite(numeric).all():
+            raise ValueError('Threshold indicator values must be finite or missing.')
+
+    out = {}
+    rows = []
+    for label in requested:
+        if mode == 'categorical':
+            indicator = np.asarray(arr[good] == label, dtype=float)
+            name = f'I[{label}]'
+        else:
+            t = float(label)
+            indicator = np.asarray(numeric <= t if threshold_operator == 'le'
+                                   else numeric > t, dtype=float)
+            name = f'I[{"<=" if threshold_operator == "le" else ">"}{t:g}]'
+        p = float(np.average(indicator, weights=w[good]))
+        sill = p * (1.0 - p)
+        if normalize and sill <= 0:
+            raise ValueError(f'Cannot normalize constant indicator {name}; p={p:g}.')
+        col = np.full(arr.size, np.nan)
+        col[good] = (indicator - p) / np.sqrt(sill) if normalize else indicator
+        out[name] = col
+        rows.append({'label': name, 'kind': mode, 'category_or_threshold': label,
+                     'operator': threshold_operator if mode == 'threshold' else '==',
+                     'n_valid': int(good.sum()), 'n_one': int(indicator.sum()),
+                     'proportion': p, 'sill': sill, 'normalized': bool(normalize)})
+    return pd.DataFrame(out, index=getattr(values, 'index', None)), pd.DataFrame(rows)
+
+
+def indicator_variofit(values, coordinates, *, category=None, threshold=None,
+                       threshold_operator='le', weights=None,
+                       fixed_indicator_sill=True, **vario_kwargs):
+    """Fit one indicator semivariogram via the existing :func:`variofit`.
+
+    Raw 0/1 units are used throughout. With ``fixed_indicator_sill=True``
+    (default), fix the *total* variance to p*(1-p), fitting an effective range
+    and optionally a nugget using spherical or exponential models. The fitter
+    uses the same lag pairs, binning and OLS/WLS weights as ``variofit``.
+    With ``fixed_indicator_sill=False``, delegate entirely to ``variofit``
+    including its plots, fitting controls and returned parameter convention.
+    When the sill is constrained, ``plot=True`` retains the standard
+    ``variofit`` counts/experimental/model layout and editable ``axes``.
+
+    Exactly one of category/threshold is required. The result retains the
+    standard ``(h, n, gamma, params, r2_wls, r2_ols)`` return contract.
+    The indicator proportion and physical sill are in ``params['indicator']``.
+
+    Gaussian ML/REML/composite likelihood are excluded from this convenience
+    function because they do not constitute Bernoulli or categorical likelihoods.
+    For categorical kriging and simulation, see ``ikrig.py``.
+    """
+    if (category is None) == (threshold is None):
+        raise ValueError('Provide exactly one of category or threshold.')
+    request = ({'categories': [category]} if category is not None
+               else {'thresholds': [threshold], 'threshold_operator': threshold_operator})
+    coords = np.asarray(coordinates, dtype=float)
+    if coords.ndim != 2 or coords.shape[0] != len(values):
+        raise ValueError('Observation and coordinate lengths must match.')
+    coord_good = np.isfinite(coords).all(axis=1)
+    values_valid = np.asarray(values)[coord_good]
+    weights_valid = None if weights is None else np.asarray(weights)[coord_good]
+    indicators, metadata = indicator_transform(values_valid, weights=weights_valid, **request)
+    info = metadata.iloc[0].to_dict()
+    if info['sill'] <= 0:
+        raise ValueError('Cannot fit a constant indicator (proportion 0 or 1).')
+    y = indicators.iloc[:, 0].to_numpy(dtype=float)
+    coords = coords[coord_good]
+    good = np.isfinite(y)
+    if int(good.sum()) < 3:
+        raise ValueError('At least three valid indicator observations are needed.')
+    options = dict(vario_kwargs)
+    fit_method = options.get('fit_method', None)
+    if fit_method is not None and str(fit_method).lower() not in ('ols', 'wls'):
+        raise ValueError('Indicator fitting supports OLS/WLS, not Gaussian ML/REML/composite.')
+    if options.get('estimator_type', 'Matheron') != 'Matheron' and fixed_indicator_sill:
+        raise ValueError('Constrained indicator-sill fitting currently requires Matheron.')
+    options.setdefault('estimator_type', 'Matheron')
+    options.setdefault('model_type', 'exponential')
+    options.setdefault('weight_fn', None)
+    options.setdefault('weight_params', None)
+    options.setdefault('fix_nugget', True)
+    options.setdefault('fix_sill', False)
+    if options.get('fix_sill'):
+        raise ValueError('Use fixed_indicator_sill instead of fix_sill=True (which fixes sill to 1).')
+    if not fixed_indicator_sill:
+        result = list(variofit(y[good], coords[good], **options))
+        result[3]['indicator'] = info
+        return tuple(result)
+    if options.get('model_type') not in ('spherical', 'exponential'):
+        raise ValueError('Constrained indicator-sill fitting supports spherical or exponential models.')
+    if options.get('bootstrap') is not None:
+        raise ValueError('Constrained indicator fit does not yet implement resampled uncertainty.')
+
+    # Reuse experimental pairs and lag definitions of variofit. Its unconstrained
+    # preliminary fit supplies robust initialization; only the sill-constrained
+    # one- or two-parameter optimization below is new.
+    plot = bool(options.pop('plot', False))
+    axes = options.pop('axes', None)
+    plot_path = options.pop('plot_path', None)
+    h,n,g,initial,_,_ = variofit(y[good], coords[good], plot=False, **options)
+    h1, n1, g1 = (a[:, 0] for a in (h, n, g))
+    weight_fn = options.get('weight_fn')
+    if weight_fn is None or str(weight_fn).lower() == 'ols':
+        fw = np.ones_like(h1)
+    else:
+        weight_params = options.get('weight_params')
+        if weight_params is None:
+            weight_params = [.25 * float(h1.max()), 1.]
+        if isinstance(weight_params, dict):
+            weight_params = [weight_params.get('b', .25*float(h1.max())),
+                             weight_params.get('alpha', 1.)]
+        fw = compute_distance_weights(h1, n1, weight_type=weight_fn,
+                                      weight_params=weight_params)
+    fw = np.asarray(fw, float)
+    if not np.isfinite(fw).all() or np.any(fw < 0) or not np.any(fw > 0):
+        raise ValueError('Invalid lag-bin fitting weights.')
+    sill = float(info['sill'])
+    nugget_fixed = bool(options['fix_nugget'])
+    # Preserve variofit's xmax_factor=None meaning: do not impose the usual
+    # domain-multiple range restriction (a generous finite solver bound remains).
+    upper_factor = (100. if options.get('xmax_factor', 2.) is None
+                    else float(options.get('xmax_factor', 2.)))
+    rupper = float(options['max_distance']) * upper_factor
+    rlower = max(1e-7, 0.05 * float(options['bin_size']))
+    if rupper <= rlower:
+        raise ValueError('Range bound is below the minimum effective range.')
+    bmax = sill * .999999
+    r_init = float(np.clip(initial['r'], rlower*1.001, rupper*.999))
+    x0 = [r_init] if nugget_fixed else [r_init, float(np.clip(initial['b'], 0, bmax))]
+    low = [rlower] if nugget_fixed else [rlower, 0.]
+    high = [rupper] if nugget_fixed else [rupper, bmax]
+    model = VARIOGRAM_MODELS[options['model_type']]
+    def unpack(theta):
+        nugget = 0. if nugget_fixed else float(theta[1])
+        return float(theta[0]), sill - nugget, nugget
+    def residual(theta):
+        return (model(h1, *unpack(theta)) - g1) * np.sqrt(fw)
+    from scipy.optimize import least_squares
+    fitted = least_squares(residual, x0=x0, bounds=(low, high),
+                           max_nfev=1500, xtol=1e-10, ftol=1e-10, gtol=1e-10)
+    if not fitted.success:
+        raise RuntimeError(f'Constrained indicator fitting failed: {fitted.message}')
+    r,c0,b = unpack(fitted.x)
+    pfit = {'r':r, 'c0':c0, 'b':b, 'bootstrap':None,
+            'indicator': info, 'model_type':options['model_type']}
+    pred = model(h1, r,c0,b)
+    r2w = r2_score_weighted(g1, pred, w=fw)
+    r2o = r2_score_weighted(g1, pred, w=None)
+    if plot:
+        # Match the existing variofit two-panel presentation exactly: counts
+        # above, experimental ordinates and the continuous fitted model below.
+        # Only the optimization is indicator-specific; plotting is not.
+        if axes is None:
+            fig = plt.figure(figsize=(12, 7), dpi=200)
+            gs_plot = gridspec.GridSpec(2, 1, height_ratios=[1, 3])
+            ax0 = plt.subplot(gs_plot[0])
+        else:
+            if len(axes) != 2 or axes[0].figure is not axes[1].figure:
+                raise ValueError('axes must be two axes belonging to one Matplotlib figure.')
+            ax0, ax1 = axes
+            fig = ax0.figure
+
+        ax0.bar(h1, n1, edgecolor='black', align='center',
+                width=float(options['bin_size']) / 2.0)
+        ax0.grid(which='minor')
+        if axes is None:
+            ax1 = plt.subplot(gs_plot[1], sharex=ax0)
+        ax1.plot(h1, g1, 'o', markeredgecolor='black', color='tab:blue',
+                 label='Experimental', zorder=5)
+        # Plot the theoretical model continuously, not by connecting lag-bin
+        # predictions. Preserve the nugget/zero-distance convention of variofit.
+        xlag_fit = np.linspace(0, float(options['max_distance']), 400)
+        _plot_variogram_model_piecewise(
+            ax1, xlag_fit, model(xlag_fit, r, c0, b), params=pfit,
+            color='k', lw=2.0, ls='-',
+            label=r'Model, $R^2$ (WLS|OLS) = %.2f|%.2f' % (r2w, r2o),
+            zorder=4, show_zero_point=True,
+        )
+        # The Bernoulli variance is the constrained total sill. Keep it
+        # visible as a separate reference, even when the fitted model and
+        # experimental estimates differ at large lags.
+        ax1.axhline(
+            sill, color='0.45', ls='--', lw=1.1,
+            label=r'Indicator sill, $p(1-p)$ = %.3f' % sill,
+            zorder=2,
+        )
+
+        plt.setp(ax0.get_xticklabels(), visible=False)
+        yticks = ax1.yaxis.get_major_ticks()
+        if yticks:
+            yticks[-1].label1.set_visible(False)
+        ax0.set_ylabel('Number of Lags, N')
+        ax0.set_ylim(0, max(n1))
+        ax1.legend(loc='upper left')
+        ax1.set_xticks(h1)
+        n_ticks = len(h1)
+        if n_ticks <= 30:
+            step = 1
+        elif n_ticks <= 50:
+            step = 2
+        elif n_ticks <= 70:
+            step = 3
+        elif n_ticks <= 90:
+            step = 4
+        else:
+            step = max(1, n_ticks // 20)
+        for i, label in enumerate(ax1.get_xticklabels()):
+            if i % step != 0:
+                label.set_visible(False)
+        ax0.xaxis.grid(True, which='major', linestyle='--')
+        ax1.xaxis.grid(True, which='major', linestyle='--')
+        ax1.set_xlim(0, float(np.max(h1) + float(options['bin_size']) / 2.0))
+        ymax = max(float(np.max(g1)), float(np.max(model(xlag_fit, r, c0, b))))
+        ax1.set_ylim(0, ymax + 0.075)
+        ax1.set_ylabel(r'Semivariance, $\gamma$ (%s)' % options['estimator_type'])
+        ax1.set_xlabel('Lag distance')
+        # Match the zero-gap, shared-x layout of the original variofit plot.
+        # Leave caller-supplied axes under the caller's layout control.
+        if axes is None:
+            fig.subplots_adjust(hspace=0.0)
+        if plot_path is not None:
+            fig.savefig(plot_path, bbox_inches='tight')
+        else:
+            plt.show()
+    return h,n,g,pfit,r2w,r2o
