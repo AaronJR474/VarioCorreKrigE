@@ -16,6 +16,7 @@ import numpy as np
 import warnings
 from scipy.linalg import cho_factor, cho_solve
 from scipy.optimize import least_squares
+from scipy.special import ndtr
 from scipy.spatial import cKDTree
 from . import anisofit as _af
 
@@ -118,12 +119,16 @@ def indicator_kriging(values, coords, targets, *, models=None, lmc_structures=No
                       proportions=None, local_proportions_obs=None,
                       local_proportions_targets=None, weights=None, max_neighbors=24,
                       distance_type='cartesian', projection='WGS84', jitter=1e-10,
-                      honor_observations=True, return_diagnostics=False):
+                      honor_observations=True, return_diagnostics=False,
+                      soft_probabilities_obs=None, soft_error_var=None):
     """Estimate categorical probabilities by class-specific SK, OK, or LVM-SK.
 
     Parameters
     ----------
-    values : (n,) categorical labels
+    values : (n,) categorical labels or None
+        Hard category labels, or None when all conditioning information is
+        supplied through ``soft_probabilities_obs``. With soft data the
+        nominal hard labels (if supplied) are not used in the estimator.
     coords, targets : (n,d), (m,d) coordinates; d=1,2,3
     models : mapping {category: specification} or list in ``categories`` order, optional
         Each specification holds ``model_type`` and either ``params`` or
@@ -152,6 +157,19 @@ def indicator_kriging(values, coords, targets, *, models=None, lmc_structures=No
         model, not fitted using validation target categories.
     honor_observations : bool
         Force exact one-hot probabilities at colocated hard-data sites.
+    soft_probabilities_obs : (n,K) array_like, optional
+        Calibrated probabilities for the observed categories, in category order.
+        Used as soft indicator values instead of one-hot labels, even when
+        no hard labels were observed. This is a linear working-indicator
+        approximation, not exact inference under a latent categorical
+        observation model. Colocated targets are not forced to hard labels.
+        SIS still requires hard categories.
+    soft_error_var : scalar, (n,) or (n,K) array_like, optional
+        Known additive error variance of the soft *indicator proxy*, in
+        squared-indicator units. Do not pass measurement-error variance of
+        the original continuous variable (e.g. variance of ln Vs30), nor
+        automatically equate it with p(1-p). Omitted means no extra error.
+        Currently supported with independent indicator models, not joint LMC.
     return_diagnostics : bool
         Also return raw uncorrected kriging estimates, correction magnitudes,
         category order and per-category working-model kriging variances.
@@ -164,11 +182,58 @@ def indicator_kriging(values, coords, targets, *, models=None, lmc_structures=No
         the posterior categorical uncertainty; use p*(1-p) or entropy.
     diagnostics : dict, optional
     """
-    values, x, cats, priors = _prepare(values, coords, categories, proportions, weights)
+    if values is None:
+        if soft_probabilities_obs is None or categories is None:
+            raise ValueError('Without hard labels, provide soft_probabilities_obs and categories.')
+        x = np.asarray(coords, float)
+        cats = np.asarray(categories)
+        if (x.ndim != 2 or x.shape[1] not in (1,2,3) or len(x) == 0
+                or not np.isfinite(x).all() or cats.ndim != 1
+                or len(cats) < 2 or len(np.unique(cats)) != len(cats)):
+            raise ValueError('Provide valid coordinates and at least two category labels.')
+        soft_input = np.asarray(soft_probabilities_obs, float)
+        if (soft_input.shape != (len(x),len(cats)) or not np.isfinite(soft_input).all()
+                or np.any((soft_input<0.) | (soft_input>1.))
+                or not np.allclose(soft_input.sum(axis=1), 1., atol=1e-8)):
+            raise ValueError('Soft category probabilities must have shape (n,K) and sum to one.')
+        priors = soft_input.mean(axis=0) if proportions is None else np.asarray(proportions,float)
+        if (priors.shape != (len(cats),) or not np.isfinite(priors).all()
+                or np.any(priors<0.) or not np.isclose(priors.sum(),1.,atol=1e-8)):
+            raise ValueError('proportions must be nonnegative, length K and sum to one.')
+        # Labels are a placeholder for paths that only operate on hard data.
+        # Both independent and LMC calculations use soft probabilities below.
+        values = np.full(len(x), cats[0], dtype=cats.dtype)
+    else:
+        values, x, cats, priors = _prepare(values, coords, categories, proportions, weights)
     t = np.asarray(targets, float)
     if t.ndim != 2 or t.shape[1] != x.shape[1] or not np.isfinite(t).all():
         raise ValueError('targets must be a finite (m,d) coordinate array matching coords.')
     K, m, n = len(cats), len(t), len(x)
+    soft = None
+    if soft_probabilities_obs is not None:
+        soft = np.asarray(soft_probabilities_obs, dtype=float)
+        if soft.shape != (n, K) or not np.isfinite(soft).all():
+            raise ValueError('soft_probabilities_obs must be a finite (n,K) array.')
+        if np.any((soft < 0.) | (soft > 1.)) or not np.allclose(soft.sum(axis=1), 1., atol=1e-8):
+            raise ValueError('Soft category probabilities must be in [0,1] and sum to one.')
+        if proportions is None:
+            priors = soft.mean(axis=0)
+    if soft_error_var is not None and soft is None:
+        raise ValueError('soft_error_var requires soft_probabilities_obs.')
+    if soft_error_var is not None and lmc_structures is not None:
+        raise ValueError('soft_error_var is not implemented for joint categorical LMC.')
+    error = None
+    if soft_error_var is not None:
+        error = np.asarray(soft_error_var, float)
+        try:
+            error = np.broadcast_to(error, (n,K))
+        except ValueError as exc:
+            if error.shape == (n,):
+                error = np.repeat(error[:,None], K, axis=1)
+            else:
+                raise ValueError('soft_error_var must be scalar, (n,) or (n,K).') from exc
+        if not np.isfinite(error).all() or np.any(error < 0.):
+            raise ValueError('soft_error_var must be nonnegative and finite.')
     if method not in ('sk','ok','lvm'):
         raise ValueError("method must be 'sk', 'ok', or 'lvm'.")
     if lmc_structures is not None:
@@ -180,8 +245,9 @@ def indicator_kriging(values, coords, targets, *, models=None, lmc_structures=No
         elif local_proportions_obs is not None or local_proportions_targets is not None:
             raise ValueError('Local proportions are only valid with method=lvm.')
         return _indicator_lmc_kriging(values,x,t,lmc_structures,cats,priors,method,
-              lm_obs,lm_t,max_neighbors,jitter,honor_observations,return_diagnostics,
-              distance_type=distance_type,projection=projection)
+              lm_obs,lm_t,max_neighbors,jitter,honor_observations and soft is None,
+              return_diagnostics, distance_type=distance_type,projection=projection,
+              soft_obs=soft)
     specs = _models_for_categories(models, cats)
     # A stationary binary indicator has variance p(1-p). Warn rather than
     # silently rescale user-provided covariance dictionaries.
@@ -211,7 +277,7 @@ def indicator_kriging(values, coords, targets, *, models=None, lmc_structures=No
     kwargs = dict(coords=x, targets=t, distance_type=distance_type,
                   projection=projection, max_neighbors=max_neighbors, jitter=jitter)
     for k, (cat, spec) in enumerate(zip(cats, specs)):
-        indicator = np.asarray(values == cat, float)
+        indicator = np.asarray(values == cat, float) if soft is None else soft[:,k]
         if method == 'sk' and priors[k] in (0., 1.) and np.all(indicator == priors[k]):
             raw[:,k] = priors[k]
             continue
@@ -225,6 +291,8 @@ def indicator_kriging(values, coords, targets, *, models=None, lmc_structures=No
                 raw[:,k] = lm_t[:,k]
                 continue
         extra = {**kwargs, **spec}
+        if error is not None:
+            extra['obs_error_var'] = error[:,k]
         if method == 'ok':
             estimate, variance = ordinary_kriging(indicator, **extra)
         elif method == 'lvm':
@@ -236,7 +304,7 @@ def indicator_kriging(values, coords, targets, *, models=None, lmc_structures=No
         kriging_variances[:,k] = variance
     corrected = _correct_probabilities(raw)
     hard_matches = np.zeros(m, bool)
-    if honor_observations:
+    if honor_observations and soft is None:
         # Exact one-hot conditioning for hard labels, independent of nugget.
         # If duplicate data locations disagree, a one-hot correction would be ambiguous.
         from scipy.spatial import cKDTree
@@ -255,7 +323,8 @@ def indicator_kriging(values, coords, targets, *, models=None, lmc_structures=No
         return corrected, dict(categories=cats.copy(), raw=raw, working_variance=kriging_variances,
             adjusted=np.any(np.abs(corrected - raw)>1e-8, axis=1),
             correction_max=delta, hard_matches=hard_matches,
-            n_adjusted=int(np.count_nonzero(delta>1e-8)))
+            n_adjusted=int(np.count_nonzero(delta>1e-8)),
+            soft_observations=soft is not None)
     return corrected
 
 
@@ -275,6 +344,12 @@ def sequential_indicator_simulation(values, coords, targets, *, models=None, lmc
     categories may have different valid isotropic or rotated covariance models.
     Returns (n_realizations, n_targets) labels in the provided category dtype.
 
+    For unconditional simulation pass values=None, coords=None and explicit
+    categories/proportions, with method='sk' or 'lvm'. The first node is
+    drawn from its prior probabilities; subsequent nodes use the same SIS
+    algorithm. SIS is a sequential approximation, not exact categorical
+    joint simulation from an arbitrary indicator covariance.
+
     The n_targets locations must be unique. Targets collocated with hard data
     are fixed without simulation. LVM maps apply to simulated nodes too.
     The method assumes stationary indicator residual covariances; 3D uses the
@@ -285,8 +360,27 @@ def sequential_indicator_simulation(values, coords, targets, *, models=None, lmc
     site, over all requested realizations. Its default is False for backwards
     compatibility; it has no effect on random sampling.
     """
-    values, x, cats, priors = _prepare(values, coords, categories, proportions, weights)
     t = np.asarray(targets, float)
+    # With no conditioning data a proper categorical prior must be supplied.
+    # Do not invent unknown ordinary-kriging proportions from simulated data.
+    unconditional = values is None or len(values)==0
+    if unconditional:
+        if values is None and coords is not None and len(coords):
+            raise ValueError('Unconditional SIS cannot have nonempty observation coordinates.')
+        if coords is not None and len(coords):
+            raise ValueError('No observation coordinates are allowed without values.')
+        if t.ndim!=2 or not len(t) or t.shape[1] not in (1,2,3):
+            raise ValueError('Unconditional SIS requires nonempty (m,d) targets.')
+        if categories is None or proportions is None or method not in ('sk','lvm') or weights is not None:
+            raise ValueError('Unconditional SIS requires categories, proportions and SK/LVM; no observation weights.')
+        cats=np.asarray(categories); priors=np.asarray(proportions,float)
+        if cats.ndim!=1 or len(cats)<2 or len(np.unique(cats))!=len(cats) or priors.shape!=(len(cats),) or not np.isfinite(priors).all() or np.any(priors<0) or not np.isclose(priors.sum(),1.,atol=1e-8):
+            raise ValueError('Invalid categories or prior proportions.')
+        values=np.empty(0,dtype=cats.dtype); x=np.empty((0,t.shape[1]))
+        if method=='lvm' and local_proportions_obs is None:
+            local_proportions_obs=np.empty((0,len(cats)))
+    else:
+        values, x, cats, priors = _prepare(values, coords, categories, proportions, weights)
     if t.ndim != 2 or t.shape[1] != x.shape[1] or not np.isfinite(t).all():
         raise ValueError('targets must be finite (m,d) locations matching coords.')
     if len(np.unique(t, axis=0)) != len(t):
@@ -307,10 +401,13 @@ def sequential_indicator_simulation(values, coords, targets, *, models=None, lmc
                                   len(x), len(t), len(cats))
     rng = np.random.default_rng(random_state)
     from scipy.spatial import cKDTree
-    tree = cKDTree(x)
-    nearest, ids = tree.query(t, k=1)
-    spatial_tol = 1e-9 * max(1., np.ptp(x, axis=0).max())
-    hard = nearest <= spatial_tol
+    if unconditional:
+        hard=np.zeros(len(t),dtype=bool); ids=np.zeros(len(t),dtype=int)
+    else:
+        tree = cKDTree(x)
+        nearest, ids = tree.query(t, k=1)
+        spatial_tol = 1e-9 * max(1., np.ptp(x, axis=0).max())
+        hard = nearest <= spatial_tol
     if np.any(hard):
         for j in np.flatnonzero(hard):
             close = tree.query_ball_point(t[j], spatial_tol)
@@ -334,6 +431,14 @@ def sequential_indicator_simulation(values, coords, targets, *, models=None, lmc
             current_values = values.copy()
             current_lvm = None if lm_obs is None else lm_obs.copy()
             for j in rng.permutation(free):
+                if not len(current_values):
+                    p = priors if lm_t is None else lm_t[j]
+                    chosen = cats[rng.choice(len(cats),p=p/p.sum())]
+                    out[r,j]=chosen
+                    current_coords=t[j:j+1].copy(); current_values=np.asarray([chosen],dtype=cats.dtype)
+                    if current_lvm is not None: current_lvm=lm_t[j:j+1].copy()
+                    if bar is not None: bar.update(1)
+                    continue
                 # Neighbour ranking only needs the selected conditioning sites.
                 # Build a candidate UNION for the per-class anisotropic metrics
                 # once, then let the original SK/OK solvers select their exact
@@ -439,7 +544,7 @@ def _joint_kernel(delta,structure):
 def _indicator_lmc_kriging(values,x,t,structures,cats,priors,method,
                             lm_obs,lm_t,max_neighbors,jitter,
                             honor_observations,return_diagnostics,*,
-                            distance_type,projection):
+                            distance_type,projection,soft_obs=None):
     """Joint indicator cokriging in a K-1 contrast basis to avoid singularity.
 
     All one-hot categories are conditioned jointly, including cross-covariances.
@@ -494,7 +599,7 @@ def _indicator_lmc_kriging(values,x,t,structures,cats,priors,method,
         Kobs.flat[::(n*qdim+1)] += float(jitter)*max(1.,float(np.max(np.diag(Kobs))))
         c0=cross.reshape(n*qdim,qdim)
         fact=cho_factor(Kobs,check_finite=False)
-        working=(y[:,None]==cats).astype(float)
+        working=(y[:,None]==cats).astype(float) if soft_obs is None else soft_obs[ix]
         if method=='lvm':
             working=working-lm_obs[ix]
             mean_t=lm_t[a]
@@ -775,3 +880,254 @@ def fit_indicator_lmc(values, coords, *, categories=None, proportions=None,
         nfev=[int(q.nfev) for q in solutions], warnings=warnings_fit,
         warning='; '.join(warnings_fit) if warnings_fit else None)
     return fitted,info
+
+
+# ---------------------------------------------------------------------------
+# Multiple-threshold indicator kriging for continuous variables
+# ---------------------------------------------------------------------------
+
+def gaussian_soft_indicator_cdf(values, thresholds, measurement_std, *,
+                                prior_mean, prior_std):
+    """Conditional threshold probabilities for uncertain Gaussian measurements.
+
+    For a latent variable Z ~ N(prior_mean, prior_std**2) and measurement
+    Y | Z ~ N(Z, measurement_std**2), return P(Z <= threshold | Y).
+    All quantities are on the *same* scale. For Vs30 in log units, supply
+    log Vs30, log thresholds, and sigma_lnVs30.
+
+    Parameters
+    ----------
+    values : (n,) array_like
+        Measured values on the chosen modelling scale.
+    thresholds : (K,) array_like
+        Strictly increasing finite thresholds on the same scale.
+    measurement_std : scalar or (n,) array_like
+        Observation standard deviations, not variances. Zero denotes an
+        exact observation.
+    prior_mean, prior_std : scalar or (n,) array_like
+        Location-specific Gaussian prior parameters on the modelling scale.
+        These should not already incorporate the same observations.
+
+    Returns
+    -------
+    probabilities : (n,K) ndarray
+        Nondecreasing conditional threshold probabilities. This calculation
+        is exact under the stated one-site normal-normal model; spatial
+        indicator kriging using these probabilities is a separate working
+        linear interpolation, not an exact latent-process posterior.
+    """
+    y = np.asarray(values, float).reshape(-1)
+    th = _check_thresholds(thresholds)
+    if y.size == 0 or not np.isfinite(y).all():
+        raise ValueError('values must contain finite measurements.')
+    def site_param(a, name, *, strict):
+        arr = np.asarray(a, float)
+        try:
+            arr = np.broadcast_to(arr, y.shape)
+        except ValueError as exc:
+            raise ValueError(f'{name} must be scalar or match values length.') from exc
+        if not np.isfinite(arr).all() or (np.any(arr <= 0.) if strict else np.any(arr < 0.)):
+            raise ValueError(f'{name} contains invalid values.')
+        return arr
+    e = site_param(measurement_std, 'measurement_std', strict=False)
+    # A prior mean can be positive, negative or zero.
+    try:
+        m0 = np.broadcast_to(np.asarray(prior_mean, float), y.shape)
+    except ValueError as exc:
+        raise ValueError('prior_mean must be scalar or match values length.') from exc
+    if not np.isfinite(m0).all():
+        raise ValueError('prior_mean must be finite.')
+    sd0 = site_param(prior_std, 'prior_std', strict=True)
+    exact = e == 0.
+    post_mean = np.array(y, copy=True)
+    post_sd = np.zeros_like(y)
+    idx = ~exact
+    # Stable precision arithmetic without computing huge inverse error scales.
+    denom = sd0[idx]**2 + e[idx]**2
+    post_mean[idx] = (e[idx]**2*m0[idx] + sd0[idx]**2*y[idx]) / denom
+    post_sd[idx] = (sd0[idx]*e[idx])/np.sqrt(denom)
+    cdf = np.empty((len(y),len(th)),float)
+    cdf[exact] = (y[exact,None] <= th[None,:]).astype(float)
+    cdf[idx] = ndtr((th[None,:]-post_mean[idx,None]) / post_sd[idx,None])
+    return cdf
+
+
+def _check_thresholds(thresholds):
+    t=np.asarray(thresholds, float)
+    if t.ndim != 1 or len(t)<1 or not np.isfinite(t).all() or np.any(np.diff(t)<=0):
+        raise ValueError('thresholds must be a nonempty, strictly increasing finite sequence.')
+    return t
+
+
+def _check_cdf(data, n, k, name):
+    arr = np.asarray(data,float)
+    if arr.shape != (n,k) or not np.isfinite(arr).all():
+        raise ValueError(f'{name} must have shape ({n},{k}) and finite values.')
+    if np.any(arr < -1e-10) or np.any(arr > 1+1e-10) or np.any(np.diff(arr,axis=1)<-1e-9):
+        raise ValueError(f'{name} rows must be nondecreasing probabilities in [0,1].')
+    return np.clip(arr,0.,1.)
+
+
+def _isotonic_cdf(raw):
+    """Euclidean projection of each row onto bounded nondecreasing CDF ordinates.
+
+    Equal-weight pool-adjacent-violators minimises the squared change to
+    kriged threshold probabilities. Clip to [0,1] after pooling; clipping
+    preserves monotonicity. Unobserved tails are assigned 0 and 1.
+    """
+    raw=np.asarray(raw,float)
+    if raw.ndim!=2 or not np.isfinite(raw).all():
+        raise ValueError('Expected finite (n_targets,n_thresholds) CDF estimates.')
+    result=np.empty_like(raw)
+    for idx, v in enumerate(raw):
+        level=[]; weight=[]; length=[]
+        for value in v:
+            level.append(float(value)); weight.append(1); length.append(1)
+            while len(level)>1 and level[-2] > level[-1]:
+                w=weight[-2]+weight[-1]
+                a=(level[-2]*weight[-2]+level[-1]*weight[-1])/w
+                level[-2:]=[a];weight[-2:]=[w];length[-2:]=[length[-2]+length[-1]]
+        result[idx]=np.clip(np.repeat(level,length),0.,1.)
+    return result
+
+
+def multiple_indicator_kriging(values, coords, targets, *, thresholds, models,
+                                method='sk', proportions=None,
+                                local_cdf_obs=None, local_cdf_targets=None,
+                                soft_cdf_obs=None, obs_error_var=None,
+                                distance_type='cartesian', projection='WGS84',
+                                max_neighbors=24, jitter=1e-10,
+                                honor_observations=True, return_diagnostics=False):
+    """Estimate a conditional CDF at multiple thresholds using indicator kriging.
+
+    Each threshold has its own univariate covariance model, supplied in
+    ascending threshold order or as {threshold: specification}. Built-in
+    variogram/correlation models, including anisotropic and nested models,
+    are passed unchanged to the existing SK/OK solvers.
+
+    Parameters
+    ----------
+    values : (n,) array_like
+        Observed continuous variable on the threshold scale. These are
+        converted to 1[values <= threshold]. When ``soft_cdf_obs`` is given,
+        those probabilities replace the hard threshold indicators.
+    coords, targets : (n,d), (m,d) array_like
+        Observation and prediction locations, d=1,2,3.
+    thresholds : (K,) array_like
+        Strictly increasing thresholds. Output CDF uses <=; for continuous
+        measurements, equality at a threshold is immaterial.
+    models : mapping or sequence
+        One covariance specification per threshold, in the same format as
+        ``indicator_kriging(models=...)``. Each independent indicator is a
+        working binary covariance, not a constrained joint LMC.
+    method : {'sk','ok','lvm'}
+        Global simple, ordinary or locally varying mean indicator kriging.
+    proportions : (K,), optional
+        Global threshold probabilities for SK. If omitted, empirical hard
+        (or soft) proportions are used. Must be nondecreasing.
+    local_cdf_obs, local_cdf_targets : (n,K), (m,K), optional
+        Required for LVM. Conditional prior CDFs supplied at both observation
+        and prediction sites, for example from an external geologic model.
+        These are not estimated by the kriging function.
+    soft_cdf_obs : (n,K), optional
+        Calibrated conditional threshold probabilities at measurement sites.
+        In a working-indicator approximation these replace hard 0/1 inputs.
+        This is not an exact posterior under a spatial latent-variable model.
+    obs_error_var : scalar, (n,) or (n,K), optional
+        Independently calibrated additive *indicator-proxy* error variances.
+        Variance on the original measurement scale is NOT appropriate here;
+        nor is p(1-p) automatically an additive observation-error variance.
+        When omitted, the soft probabilities enter without extra error.
+    honor_observations : bool, default True
+        For hard indicators, enforce their CDF at colocated targets. Never
+        force uncertain soft observations to hard categories.
+
+    Returns
+    -------
+    cdf : (m,K) ndarray
+        Corrected nondecreasing conditional CDF ordinates in [0,1].
+    diagnostics : dict, optional
+        Includes ``class_probabilities`` with K+1 disjoint bin masses,
+        ``raw_cdf``, corrections and working kriging variances. The final
+        class corresponds to values greater than the largest threshold.
+        The bounded isotonic correction repairs order relations but is not a
+        substitute for a jointly valid threshold covariance model.
+    """
+    th = _check_thresholds(thresholds)
+    x=np.asarray(coords,float);tar=np.asarray(targets,float)
+    y=np.asarray(values,float).reshape(-1)
+    if x.ndim!=2 or x.shape[1] not in (1,2,3) or y.shape!=(len(x),) or not len(x):
+        raise ValueError('values and coords must have shapes (n,) and (n,d).')
+    if tar.ndim!=2 or tar.shape[1]!=x.shape[1] or not np.isfinite(tar).all() or not np.isfinite(x).all() or not np.isfinite(y).all():
+        raise ValueError('Coordinates and observations must be finite and dimensionally compatible.')
+    if method not in ('sk','ok','lvm'):
+        raise ValueError("method must be 'sk', 'ok' or 'lvm'.")
+    n,m,k=len(y),len(tar),len(th)
+    specs=_models_for_categories(models,th)
+    soft=None if soft_cdf_obs is None else _check_cdf(soft_cdf_obs,n,k,'soft_cdf_obs')
+    indicators=(y[:,None]<=th[None,:]).astype(float) if soft is None else soft
+    if proportions is None:
+        pi=indicators.mean(axis=0)
+    else:
+        pi=np.asarray(proportions,float)
+        if pi.shape!=(k,) or not np.isfinite(pi).all() or np.any(pi<0) or np.any(pi>1) or np.any(np.diff(pi)<-1e-9):
+            raise ValueError('proportions must be a nondecreasing CDF vector in [0,1].')
+    prior_obs=prior_tar=None
+    if method=='lvm':
+        if local_cdf_obs is None or local_cdf_targets is None:
+            raise ValueError('LVM requires both local_cdf_obs and local_cdf_targets.')
+        prior_obs=_check_cdf(local_cdf_obs,n,k,'local_cdf_obs')
+        prior_tar=_check_cdf(local_cdf_targets,m,k,'local_cdf_targets')
+    elif local_cdf_obs is not None or local_cdf_targets is not None:
+        raise ValueError('Local CDFs require method=lvm.')
+    e=None
+    if obs_error_var is not None:
+        tmp=np.asarray(obs_error_var,float)
+        if tmp.ndim==1 and tmp.shape==(n,):
+            tmp=tmp[:,None]
+        try:e=np.broadcast_to(tmp,(n,k))
+        except ValueError as exc:raise ValueError('obs_error_var must be scalar, (n,) or (n,K).') from exc
+        if not np.isfinite(e).all() or np.any(e<0):
+            raise ValueError('obs_error_var must be finite and nonnegative.')
+    raw=np.zeros((m,k),float)
+    vv=np.zeros((m,k),float)
+    for j,spec in enumerate(specs):
+        q=indicators[:,j]
+        if soft is None and np.all(q==q[0]) and (method=='ok' or (method=='sk' and pi[j]==q[0])):
+            raw[:,j]=q[0]
+            continue
+        kwargs=dict(coords=x,targets=tar,distance_type=distance_type,
+                    projection=projection,max_neighbors=max_neighbors,
+                    jitter=jitter,**spec)
+        if e is not None:kwargs['obs_error_var']=e[:,j]
+        if method=='ok':
+            pred, v=ordinary_kriging(q,**kwargs)
+        elif method=='lvm':
+            pred, v=simple_kriging(q,mean='lvm',mean_obs=prior_obs[:,j],
+                                   mean_targets=prior_tar[:,j],**kwargs)
+        else:
+            pred, v=simple_kriging(q,mean=float(pi[j]),**kwargs)
+        raw[:,j]=pred
+        vv[:,j]=v
+    cdf=_isotonic_cdf(raw)
+    hard=np.zeros(m,bool)
+    if honor_observations and soft is None:
+        tree=cKDTree(x)
+        dist, ix=tree.query(tar,k=1)
+        tol=1e-9*max(1.,np.ptp(x,axis=0).max())
+        hard=dist<=tol
+        if hard.any():
+            for t_idx in np.flatnonzero(hard):
+                ids=tree.query_ball_point(tar[t_idx],r=tol)
+                if np.any(y[ids]!=y[ids[0]]):
+                    raise ValueError('Conflicting hard observations at the same coordinate.')
+            cdf[hard]=(y[ix[hard],None]<=th[None,:]).astype(float)
+    cls=np.diff(np.c_[np.zeros(m),cdf,np.ones(m)],axis=1)
+    if return_diagnostics:
+        diff=np.max(np.abs(cdf-raw),axis=1)
+        return cdf, dict(thresholds=th.copy(),raw_cdf=raw,
+                         working_variance=vv,class_probabilities=cls,
+                         corrected=diff>1e-9,n_corrected=int(np.sum(diff>1e-9)),
+                         max_correction=diff,hard_matches=hard,
+                         soft_observations=soft is not None)
+    return cdf

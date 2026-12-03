@@ -20,40 +20,14 @@ identifiers:
     value: 10.5281/zenodo.17070522
 repository-code: 'https://github.com/AaronJR474/VarioCorreKrigE'
 abstract: >-
-  VarioCorreKrigE is a Python-based geostatistical toolkit
-  developed for simple to advanced spatial analysis, with
-  particular emphasis on earthquake engineering and
-  natural‑hazard applications rather than full geophysical
-  forward modelling. The framework integrates experimental
-  variogram and correlogram estimation, parametric model
-  fitting, auto‑ and cross‑dependence analysis, grouped and
-  multivariate workflows, and kriging-based spatial
-  interpolation within a consistent and extensible
-  environment. While engineered primarily for analysing
-  spatially distributed variables such as ground‑motion
-  intensities, residuals, site-condition proxies, and other
-  engineering-relevant datasets, the package also
-  accommodates both distance‑based and angular dependence
-  structures.
-
-
-  Importantly, VarioCorreKrigE also supports traditional
-  geophysical spatial‑estimation techniques including
-  cokriging, collocated cokriging, and related multivariate
-  interpolation methods which can be used as exploratory
-  tools or as part of more formal dependence‑modelling
-  workflows. In addition, the framework incorporates
-  advanced statistical capabilities such as variogram and
-  correlogram bootstrapping for pseudo‑posterior parameter
-  estimation, as well as a full implementation of empirical
-  Bayesian kriging (EBK) for propagating parameter
-  uncertainty into spatial predictions. By combining robust
-  estimation procedures, flexible covariance and correlation
-  modelling, and practical visualisation tools,
-  VarioCorreKrigE provides a reproducible platform for
-  characterising spatial variability, quantifying
-  dependence, and supporting engineering decision‑making in
-  seismic and broader natural‑hazard contexts.
+  VarioCorreKrigE is a Python package for spatial statistics and
+  geostatistical analysis, with particular emphasis on engineering
+  and natural-hazard applications. It supports empirical variograms
+  and correlograms, anisotropic and multivariate covariance modelling,
+  likelihood and bootstrap estimation, kriging and cokriging,
+  regression and block kriging, spatial cross-validation, Gaussian
+  and indicator simulation, and propagation of covariance parameter
+  uncertainty. Fitted models can be reused in prediction and simulation.
 keywords:
   - geostatistics
   - spatial statistics
@@ -66,6 +40,6 @@ keywords:
   - multi-variate spatial analysis
   - cross-variograms
   - cross-correlation modelling
-license: GPL-3.0
-version: 2.0.0
-date-released: '2026-03-25'
+license: Apache-2.0
+version: 3.0.0
+

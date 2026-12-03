@@ -27,40 +27,7 @@ from VarioCorreKrigE.krig_utils import (
 )
 
 
-def _psd_factor(cov, *, name="covariance"):
-    """Factor a symmetric PSD covariance, allowing exact zero eigenvalues.
-
-    Significant negative eigenvalues are rejected; only roundoff-scale negative
-    eigenvalues are clipped to zero. We deliberately do not silently repair
-    substantially invalid covariance models.
-    """
-    A = np.asarray(cov, float)
-    if A.ndim != 2 or A.shape[0] != A.shape[1] or not np.all(np.isfinite(A)):
-        raise ValueError(f"{name} must be a finite square matrix.")
-    scale = max(1.0, np.max(np.abs(A))) if A.size else 1.0
-    if not np.allclose(A, A.T, rtol=1.e-12, atol=1.e-12*scale):
-        raise ValueError(f"{name} must be symmetric.")
-    A = 0.5*(A + A.T)
-    try:
-        return np.linalg.cholesky(A)
-    except np.linalg.LinAlgError:
-        w, V = np.linalg.eigh(A)
-        if np.min(w, initial=0.) < -1.e-9*scale:
-            raise np.linalg.LinAlgError(f"{name} is not positive semidefinite. ")
-        return V * np.sqrt(np.maximum(w, 0.0))[None, :]
-
-
-def _as_offset(mean, count, *, name):
-    x = np.asarray(mean, dtype=float)
-    if x.ndim == 0:
-        out = np.full(count, float(x))
-    else:
-        if x.shape != (count,):
-            raise ValueError(f"{name} must be scalar or have shape ({count},).")
-        out = x.copy()
-    if not np.all(np.isfinite(out)):
-        raise ValueError(f"{name} contains nonfinite values.")
-    return out
+from .rmvns import _psd_factor, _as_offset, _draw_gaussian_batch, _positive_int
 
 
 class GaussianConditioner:
@@ -95,38 +62,55 @@ class GaussianConditioner:
         Ft = np.zeros((m, 0)) if F_targets is None else np.asarray(F_targets,float)
         if Fo.ndim != 2 or Ft.ndim != 2 or Fo.shape[0] != n or Ft.shape[0] != m or Fo.shape[1] != Ft.shape[1]:
             raise ValueError("F_observations and F_targets must have matching mean-column counts.")
+        if not (n and m and np.isfinite(self.observations).all() and np.isfinite(Fo).all() and np.isfinite(Ft).all()):
+            raise ValueError('Finite observations and design matrices and nonempty supports are required.')
+        for mat,name in [(self.K,'observation covariance'),(self.C_tt,'target covariance')]:
+            if not np.isfinite(mat).all() or not np.allclose(mat,mat.T,rtol=1e-12,atol=1e-12*max(np.max(abs(mat)),np.finfo(float).tiny)):
+                raise ValueError(f'{name} must be finite and symmetric.')
         self.F_observations = Fo
         self.F_targets = Ft
-        self.K_factor = cho_factor(self.K, lower=True, check_finite=True)
-        kiC = cho_solve(self.K_factor, self.C_ot, check_finite=False)
-        if Fo.shape[1]:
-            kiF = cho_solve(self.K_factor, Fo, check_finite=False)
-            H = Fo.T @ kiF
-            if np.linalg.matrix_rank(H) < H.shape[0]:
-                raise ValueError("Unknown mean columns are not identifiable from observations.")
-            M = Ft - self.C_ot.T @ kiF
-            adjust = np.linalg.solve(H, M.T)
-            weights = (kiC + kiF @ adjust).T
-            C_expected = self.C_tt - self.C_ot.T @ kiC + M @ adjust
-        else:
-            weights = kiC.T
-            C_expected = self.C_tt - self.C_ot.T @ kiC
+        scale=max(np.max(abs(self.C_tt)),np.finfo(float).tiny)
         self.exact_operator = weights_override is None
-        self.weights = weights if weights_override is None else np.asarray(weights_override, float)
-        if self.weights.shape != (m, n):
-            raise ValueError(f"weights_override must have shape ({m}, {n}).")
-        if weights_override is None:
-            C = C_expected
+        self._joint_factor = None
+        if self.exact_operator:
+            self.K_factor = cho_factor(self.K, lower=True, check_finite=True)
+            kiC = cho_solve(self.K_factor, self.C_ot, check_finite=False)
+            base = self.C_tt - self.C_ot.T @ kiC
+            base = 0.5*(base+base.T)
+            if Fo.shape[1]:
+                # The mean-estimation term must not conceal an indefinite
+                # original observation/target covariance (Schur complement).
+                _psd_factor(base, name='known-mean Schur complement', reference_scale=scale)
+                kiF = cho_solve(self.K_factor, Fo, check_finite=False)
+                H = Fo.T @ kiF
+                if np.linalg.matrix_rank(H) < H.shape[0]:
+                    raise ValueError("Unknown mean columns are not identifiable from observations.")
+                M = Ft - self.C_ot.T @ kiF
+                adjust = np.linalg.solve(H, M.T)
+                self.weights = (kiC + kiF @ adjust).T
+                C = base + M @ adjust
+            else:
+                self.weights = kiC.T
+                C = base
         else:
-            # Exact covariance of the correction simulator with arbitrary W.
+            # An explicitly supplied prediction operator need not invert the
+            # full observation covariance (e.g. repeated secondary supports).
+            self.weights = np.asarray(weights_override,float)
+            if self.weights.shape != (m,n) or not np.isfinite(self.weights).all():
+                raise ValueError(f'weights_override must be finite, shape ({m}, {n}).')
+            if Fo.shape[1] and not np.allclose(self.weights@Fo,Ft,rtol=1e-8,atol=1e-9):
+                raise ValueError('weights_override violates the supplied unknown-mean constraints.')
+            self._joint_factor = _psd_factor(np.block([[self.K,self.C_ot],[self.C_ot.T,self.C_tt]]),name='unconditional joint covariance')
             C = (self.C_tt - self.weights @ self.C_ot -
                  self.C_ot.T @ self.weights.T + self.weights @ self.K @ self.weights.T)
         self.conditional_mean = self.mean_targets + self.weights @ (self.observations-self.mean_observations)
         self.conditional_cov = 0.5*(C+C.T)
-        self.conditional_var = np.diag(self.conditional_cov).copy()
-        if np.min(self.conditional_var, initial=0) < -1.e-8*max(1, np.max(np.abs(np.diag(self.C_tt)))):
-            raise np.linalg.LinAlgError("Negative conditional variance; invalid covariance/mean model.")
-        _psd_factor(self.conditional_cov, name="conditional covariance")
+        self._conditional_factor = _psd_factor(self.conditional_cov, name='conditional covariance',reference_scale=scale)
+        # Factor-derived variance cannot be negative from cancellation. Only
+        # reconstruct covariance if cancellation produced a negative diagonal.
+        self.conditional_var = np.sum(self._conditional_factor**2,axis=1)
+        if np.any(np.diag(self.conditional_cov)<0):
+            self.conditional_cov = self._conditional_factor@self._conditional_factor.T
 
     def sample(self, n_realizations=1, *, method="direct", batch_size=256,
                random_state=None, unconditional_simulator=None, return_cov=False):
@@ -139,29 +123,27 @@ class GaussianConditioner:
         may return (Y_star, Z_star) in shapes (batch, n_observations) and
         (batch, n_targets), permitting efficient spatial simulators in future.
         """
-        R = int(n_realizations)
-        bs = int(batch_size)
-        if R < 1 or bs < 1:
-            raise ValueError("n_realizations and batch_size must be positive integers.")
+        R = _positive_int(n_realizations, "n_realizations")
+        bs = _positive_int(batch_size, "batch_size")
         if method not in ("direct", "cbk"):
             raise ValueError("method must be 'direct' or 'cbk'.")
         rng = np.random.default_rng(random_state)
         out = np.empty((R, len(self.mean_targets)), float)
         if method == "direct":
-            factor = _psd_factor(self.conditional_cov, name="conditional covariance")
+            factor = self._conditional_factor
         elif unconditional_simulator is None:
             K, C, T = self.K, self.C_ot, self.C_tt
             joint = np.block([[K, C], [C.T, T]])
-            factor = _psd_factor(joint, name="unconditional joint covariance")
+            factor = self._joint_factor if self._joint_factor is not None else _psd_factor(joint, name="unconditional joint covariance")
         for first in range(0, R, bs):
             b = min(bs,R-first)
             if method == "direct":
-                out[first:first+b] = self.conditional_mean + (factor @ rng.standard_normal((factor.shape[1],b))).T
+                out[first:first+b] = self.conditional_mean + _draw_gaussian_batch(factor, rng, b)
             else:
                 if unconditional_simulator is None:
-                    v = factor @ rng.standard_normal((factor.shape[1],b))
-                    uo = self.mean_observations + v[:len(self.observations), :].T
-                    ut = self.mean_targets + v[len(self.observations):, :].T
+                    v = _draw_gaussian_batch(factor, rng, b)
+                    uo = self.mean_observations + v[:, :len(self.observations)]
+                    ut = self.mean_targets + v[:, len(self.observations):]
                 else:
                     uo, ut = unconditional_simulator(b, rng)
                     uo = np.asarray(uo, float)
@@ -261,10 +243,16 @@ def cmvns(values, coords, targets, *, model_family="variogram", model_type="expo
           standardize=False, method="direct", n_realizations=1,
           batch_size=256, random_state=None, return_cov=False, jitter=0.0,
           unconditional_simulator=None, weights_override=None,
-          gaussian_transform=None):
+          gaussian_transform=None, mean_obs=None, mean_targets=None,
+          drift="constant", drift_obs=None, drift_targets=None, add_intercept=True):
     """Conditional multivariate Gaussian simulation for SK, OK, CCK and LMC.
 
-    The default is *known mean*, corresponding to simple kriging. Set
+    The default is *known mean*, corresponding to simple kriging.
+    For known spatial offsets supply both mean_obs and mean_targets. For
+    universal kriging use mean_constraints='universal' and the drift options
+    of universal_kriging; the full drift-estimation covariance is retained.
+    These high-level extensions are univariate; arbitrary multivariate mean
+    design matrices are supported through gaussian_conditioner. Set
     ``mean_constraints='ordinary'`` for unknown univariate constant mean;
     with secondary data, 'common' uses the historical standardized OCK
     constraint, 'separate' estimates two independent means, and
@@ -331,12 +319,22 @@ def cmvns(values, coords, targets, *, model_family="variogram", model_type="expo
             obs_error_var=obs_error_var,obs_error_cov=obs_error_cov,
             target_type=target_type,same_observation_indices=same_observation_indices,
             future_error_var=future_error_var,jitter=jitter)
-        Fobs,Ftar = gaussian_mean_design(len(z),0,len(T),constraints=mean_constraints)
-        mu_o = _as_offset(mean,len(z),name="mean") if not Fobs.shape[1] else np.zeros(len(z))
-        mu_t = _as_offset(mean,len(T),name="mean") if not Fobs.shape[1] else np.zeros(len(T))
+        if mean_constraints == 'universal':
+            from .ukrig import _design_matrices
+            Fobs,Ftar = _design_matrices(X,T,drift,drift_obs,drift_targets,add_intercept)
+        else:
+            if drift != 'constant' or drift_obs is not None or drift_targets is not None or not add_intercept:
+                raise ValueError("Drift options require mean_constraints='universal'.")
+            Fobs,Ftar = gaussian_mean_design(len(z),0,len(T),constraints=mean_constraints)
+        if (mean_obs is None) != (mean_targets is None):
+            raise ValueError('Supply both mean_obs and mean_targets.')
+        mu_o = _as_offset(mean_obs,len(z),name='mean_obs') if mean_obs is not None else (_as_offset(mean,len(z),name='mean') if not Fobs.shape[1] else np.zeros(len(z)))
+        mu_t = _as_offset(mean_targets,len(T),name='mean_targets') if mean_targets is not None else (_as_offset(mean,len(T),name='mean') if not Fobs.shape[1] else np.zeros(len(T)))
         scale, centre = 1., 0.
         work_values = z
     else:
+        if mean_obs is not None or mean_targets is not None or mean_constraints=='universal' or drift != 'constant' or drift_obs is not None or drift_targets is not None or not add_intercept:
+            raise ValueError('Use gaussian_conditioner for multivariate mean offsets or general drift.')
         if secondary_values is None or secondary_coords is None:
             raise ValueError("Bivariate LMC requires both secondary_values and secondary_coords.")
         y = np.asarray(secondary_values,float).ravel()
@@ -532,6 +530,11 @@ def cmvns_collocated(primary_values, primary_coords, collocated_secondary_values
     but are NOT the unique full-joint Gaussian posterior (which is available
     through ``cmvns(..., structures=markov_lmc_structures(...))``).
 
+    With intrinsic variants, do not supply the same noiseless secondary
+    datum twice (as both a neighboring and target-collocated observation).
+    Redundant exact observations can make the named shortcut system singular.
+    Use the datum once, or use full joint conditioning with distinct observations.
+
     All observation-error arrays are variances. Existing shortcut functions
     retain their original defaults. This convenience function deliberately
     exposes no unknown-mean variations beyond the named ordinary common-mean
@@ -604,4 +607,6 @@ def cmvns_collocated(primary_values, primary_coords, collocated_secondary_values
     ans['full_joint_posterior']=False
     if not np.allclose(ans['mean'],reference_mean,atol=1e-8,rtol=1e-8):
         raise RuntimeError("Markov correction operator does not reproduce the named shortcut's estimate.")
+    if not np.allclose(ans["variance"],reference_var,atol=1e-8,rtol=1e-8):
+        raise RuntimeError("Markov correction operator does not reproduce the named shortcut's variance.")
     return ans

@@ -5,13 +5,13 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "VarioCorreKrigE"
 version = "3.0.0"
-description = "Variogram, correlation, anisotropic covariance modelling, kriging and conditional simulation"
+description = "Geostatistical modelling, kriging, spatial validation and random-field simulation"
 readme = {file = "README.md", content-type = "text/markdown"}
 requires-python = ">=3.10"
 authors = [{name = "Aaron Jerome Rampersad"}]
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-keywords = ["geostatistics", "spatial statistics", "variogram", "correlogram", "kriging", "cokriging", "anisotropy", "LMC", "conditional simulation"]
+keywords = ["geostatistics", "spatial statistics", "variogram", "correlogram", "kriging", "cokriging", "anisotropy", "LMC", "block kriging", "regression kriging", "spatial cross-validation", "random fields"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
@@ -27,8 +27,9 @@ classifiers = [
 dynamic = ["dependencies"]
 
 [project.optional-dependencies]
-bayesmcmc = ["jax>=0.4.30", "numpyro>=0.18.0", "arviz>=0.18", "xarray>=2024.1"]
-notebooks = ["jupyterlab>=4", "ipykernel>=6"]
+bayesmcmc = ["jax>=0.4.38", "numpyro>=0.18.0", "arviz>=0.18,<1.0", "xarray>=2024.1"]
+notebooks = ["jupyterlab>=4", "ipykernel>=6", "seaborn>=0.13", "geopandas>=1.0", "shapely>=2.0"]
+test = ["pytest>=8", "nbformat>=5.10", "nbclient>=0.10"]
 
 [project.urls]
 Homepage = "https://github.com/AaronJR474/VarioCorreKrigE"

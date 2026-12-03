@@ -158,6 +158,114 @@ def pearsonr_cen(value1, value2):
     return float(stats.pearsonr(x, y).statistic)
 
 
+# Explicit opt-in estimators for undirected auto-correlograms. The legacy
+# endpoint estimators and all cross-correlation interfaces remain unchanged.
+_SYMMETRIC_PEARSON = ("pearsonr", "uncentered pearsonr")
+_CORRELATION_TYPES = (*_SYMMETRIC_PEARSON, "spearman")
+
+
+class _SymmetricPearsonBins:
+    """Stable mergeable moments of the two endpoints of each unordered pair.
+
+    n counts spatial pairs, not the 2*n oriented samples. m2 is the sum of
+    squared deviations of the 2*n endpoints about their common mean; d2 is
+    sum((x-y)**2). Thus rho = 1 - d2/m2 for centered Pearson, and the
+    uncentered denominator is m2 + 2*n*mean**2. No reversed pairs are stored.
+    """
+    def __init__(self, n_bins):
+        self.n = np.zeros(n_bins, dtype=np.int64)
+        self.mean = np.zeros(n_bins)
+        self.origin = np.zeros(n_bins)
+        self.m2 = np.zeros(n_bins)
+        self.d2 = np.zeros(n_bins)
+
+    def _merge_bin(self, k, n, origin, mean, m2, d2):
+        if not n:
+            return
+        old = self.n[k]
+        if not old:
+            self.n[k], self.origin[k], self.mean[k] = n, origin, mean
+            self.m2[k], self.d2[k] = m2, d2
+            return
+        total = old + n
+        delta = (origin - self.origin[k]) + (mean - self.mean[k])
+        self.m2[k] += m2 + 2.0 * old * (n / total) * delta**2
+        self.mean[k] += delta * (n / total)
+        self.d2[k] += d2
+        self.n[k] = total
+
+    def add(self, bins, x, y):
+        x, y, bins = np.asarray(x, float), np.asarray(y, float), np.asarray(bins)
+        good = np.isfinite(x) & np.isfinite(y)
+        x, y, bins = x[good], y[good], bins[good]
+        for k in np.unique(bins):
+            use = bins == k
+            a, b = x[use], y[use]
+            origin = a[0]
+            a, b = a - origin, b - origin
+            mean = 0.5 * (a.mean() + b.mean())
+            self._merge_bin(k, len(a), origin, mean,
+                            np.sum((a-mean)**2) + np.sum((b-mean)**2),
+                            np.sum((a-b)**2))
+
+    def merge(self, other):
+        for k in np.flatnonzero(other.n):
+            self._merge_bin(k, other.n[k], other.origin[k], other.mean[k],
+                            other.m2[k], other.d2[k])
+        return self
+
+    def correlation(self, correlation_type):
+        denominator = self.m2.copy()
+        if correlation_type == "uncentered pearsonr":
+            denominator += 2.0 * self.n * (self.origin + self.mean)**2
+        valid = (self.n >= 3) & (denominator > 0) & np.isfinite(denominator)
+        rho = np.full(self.n.shape, np.nan)
+        rho[valid] = np.clip(1.0 - self.d2[valid]/denominator[valid], -1., 1.)
+        return rho
+
+
+def _symmetric_pearson(value1, value2, correlation_type):
+    x, y = np.asarray(value1, float).ravel(), np.asarray(value2, float).ravel()
+    if x.shape != y.shape:
+        raise ValueError("value1 and value2 must have the same shape.")
+    moments = _SymmetricPearsonBins(1)
+    moments.add(np.zeros(x.size, dtype=int), x, y)
+    return float(moments.correlation(correlation_type)[0])
+
+
+def pearsonr_symmetric(value1, value2):
+    """Centered Pearson of both orientations of finite unordered pairs.
+
+    At least three spatial pairs and nonzero pooled endpoint variance are
+    required. The two endpoint marginals have the same mean and variance.
+    """
+    return _symmetric_pearson(value1, value2, "pearsonr")
+
+
+def pearsonr_uncen_symmetric(value1, value2):
+    """Uncentered Pearson of both orientations of finite unordered pairs."""
+    return _symmetric_pearson(value1, value2, "uncentered pearsonr")
+
+
+def _symmetric_spearman(value1, value2):
+    """Spearman on both orientations of unordered pairs, with common ranks."""
+    x, y = np.asarray(value1, float).ravel(), np.asarray(value2, float).ravel()
+    if x.shape != y.shape:
+        raise ValueError("Endpoint arrays must have the same shape.")
+    good = np.isfinite(x) & np.isfinite(y)
+    x, y = x[good], y[good]
+    if len(x) < 3:
+        return np.nan
+    ranks = stats.rankdata(np.r_[x, y])
+    return pearsonr_symmetric(ranks[:len(x)], ranks[len(x):])
+
+
+def _auto_correlation_function(correlation_type):
+    return {"pearsonr": pearsonr_symmetric,
+            "uncentered pearsonr": pearsonr_uncen_symmetric,
+            "spearman": _symmetric_spearman}[correlation_type]
+
+
 def spearmanr_bin(value1, value2):
     """
     Compute Spearman's rank correlation coefficient.
@@ -1436,6 +1544,7 @@ def _stream_correlation_matrix(
     balltree_leaf_size=40,
     max_neighbors=None,
     query_chunk_size=512,
+    symmetric_auto=True,
 ):
     """
     Compute all auto- and cross-correlograms in one streamed neighbour pass.
@@ -1510,7 +1619,9 @@ def _stream_correlation_matrix(
 
     Notes
     -----
-    The unique-pair orientation matches `correfit` and `crosscorrefit`:
+    Auto-components use symmetric endpoints by default; off-diagonal cross-components
+    retain their original orientation. For crosscorrefit alone, symmetric_auto=False.
+    The unique-pair orientation for cross-components:
     source values come from the smaller row index and target values from the
     larger row index. The matrix is not forcibly symmetrized here;
     `multicrosscorrefit` fits the unique ``i <= j`` components and mirrors those
@@ -1530,12 +1641,10 @@ def _stream_correlation_matrix(
         )
 
     correlation_type = str(correlation_type).lower().strip()
-    if correlation_type not in {
-        "pearsonr", "uncentered pearsonr", "spearman"
-    }:
+    if correlation_type not in _CORRELATION_TYPES:
         raise ValueError(
             "correlation_type must be 'pearsonr', "
-            "'uncentered pearsonr', or 'spearman'."
+            "'uncentered pearsonr' or 'spearman'."
         )
 
     nmax = int(np.ceil(float(max_distance) / float(bin_size)))
@@ -1546,6 +1655,20 @@ def _stream_correlation_matrix(
     h_full = _make_lag_axis(nmax, bin_size, lag_repr=lag_repr)
     n_pair_chunks = 0
 
+    if symmetric_auto and n_variables == 1 and correlation_type in _SYMMETRIC_PEARSON:
+        moments = _SymmetricPearsonBins(nmax)
+        for i, j, distances in _iter_unique_balltree_pairs(
+            coords, distance_type, max_distance, bin_size,
+            balltree_leaf_size=balltree_leaf_size, max_neighbors=max_neighbors,
+            query_chunk_size=query_chunk_size,
+        ):
+            n_pair_chunks += 1
+            bins = np.minimum(np.floor(distances / bin_size).astype(np.intp), nmax-1)
+            moments.add(bins, values[i, 0], values[j, 0])
+        if not n_pair_chunks:
+            raise ValueError("No unique neighbour pairs were found within max_distance.")
+        return h_full, moments.n[:, None, None], moments.correlation(correlation_type)[:, None, None]
+
     if correlation_type in {"pearsonr", "uncentered pearsonr"}:
         shape = (nmax, n_variables, n_variables)
         counts = np.zeros(shape, dtype=np.int64)
@@ -1554,6 +1677,7 @@ def _stream_correlation_matrix(
         sum_x2 = np.zeros(shape, dtype=np.float64)
         sum_y2 = np.zeros(shape, dtype=np.float64)
         sum_xy = np.zeros(shape, dtype=np.float64)
+        diagonal = [_SymmetricPearsonBins(nmax) for _ in range(n_variables)] if symmetric_auto else None
 
         for i_idx, j_idx, distances in _iter_unique_balltree_pairs(
             coords,
@@ -1571,6 +1695,9 @@ def _stream_correlation_matrix(
             source = values[i_idx, :]
             target = values[j_idx, :]
 
+            if diagonal is not None:
+                for a, moments in enumerate(diagonal):
+                    moments.add(bin_idx, source[:, a], target[:, a])
             for k in np.unique(bin_idx):
                 use = bin_idx == k
                 x = source[use, :]
@@ -1631,6 +1758,9 @@ def _stream_correlation_matrix(
                 )
                 rho[valid] = sum_xy[valid] / denominator[valid]
 
+        if diagonal is not None:
+            for a, moments in enumerate(diagonal):
+                rho[:, a, a] = moments.correlation(correlation_type)
         finite = np.isfinite(rho)
         rho[finite] = np.clip(rho[finite], -1.0, 1.0)
         return h_full, counts, rho
@@ -1685,7 +1815,7 @@ def _stream_correlation_matrix(
                 finite = np.isfinite(x) & np.isfinite(y)
                 counts[k, a, b] = int(np.count_nonzero(finite))
                 rho[k, a, b] = _safe_bin_correlation(
-                    spearmanr_bin,
+                    _symmetric_spearman if symmetric_auto and a == b else spearmanr_bin,
                     x[finite],
                     y[finite],
                     min_pairs=3,
@@ -2379,7 +2509,8 @@ def correfit(
     bin_size : float
         Width of the equal lag bins, in the same units as `max_distance`.
     correlation_type : {'pearsonr', 'uncentered pearsonr', 'spearman'}
-        Correlation estimator used within each lag bin.
+        Auto-correlation uses both orientations of each unordered spatial pair;
+        Pearson uses common endpoint moments and Spearman common ranks.
     model_type : {'spherical', 'exponential', 'gaussian', 'cubic',
                   'powered_exponential', 'matern', 'damped_cosine_angle',
                   'angular_dissimilarity'}
@@ -2467,12 +2598,12 @@ def correfit(
     The fitted model satisfies ``rho(0)=1``. When ``alpha < 1``, its positive-lag
     limit is ``rho(0+) = alpha``.
 
-    Unique-pair orientation is identical to the finalized variogram workflow:
-    for each pair, source values use the smaller row index and target values use
-    the larger row index. Unlike a semivariance contribution, a Pearson or
-    Spearman coefficient formed from these endpoint vectors is not invariant to
-    arbitrary dataframe row permutations. Preserve a stable row order when
-    comparing fits.
+    Each unordered pair contributes both endpoint orientations to the
+    auto-correlation statistic, but counts as one pair. Pearson uses common
+    endpoint moments; Spearman ranks the pooled endpoints. The estimates are
+    invariant to row permutation up to roundoff when max_neighbors=None.
+    A finite neighbour cap can change the retained pair set. Pair bootstrap
+    resamples whole unordered pairs. Cross-variable estimators are unchanged.
     """
 
     values = np.asarray(values, dtype=float).ravel()
@@ -2533,7 +2664,7 @@ def correfit(
     if str(fit_method).lower() in ('ml','reml','composite'):
         if distance_type not in ('cartesian','euclidean'):
             raise ValueError('Gaussian likelihood requires projected Euclidean coordinates.')
-        if correlation_type != 'pearsonr':
+        if correlation_type not in ('pearsonr',):
             raise ValueError('Likelihood fits a Gaussian covariance, not the rank or uncentred '
                              'Pearson estimator. Use correlation_type=pearsonr.')
         if bootstrap is not None:
@@ -2639,13 +2770,7 @@ def correfit(
                         y_pair[draw],
                         bin_size,
                         max_distance,
-                        (
-                            pearsonr_uncen
-                            if correlation_type == "uncentered pearsonr"
-                            else pearsonr_cen
-                            if correlation_type == "pearsonr"
-                            else spearmanr_bin
-                        ),
+                        _auto_correlation_function(correlation_type),
                         lag_repr=lag_repr,
                     )
                     n_full_b = n_full_b.ravel()
@@ -2929,7 +3054,10 @@ def correfitpool(
     Spatial pairs are formed within each group given by `index_col`, never
     between groups. Each eligible pair contributes once to its lag bin.
     The pooled correlation is computed from *all* paired values, not from
-    an average of correlations estimated separately for each group.
+    an average of correlations estimated separately for each group. Both Pearson estimators use common endpoint moments across all groups;
+    counts still refer to unordered pairs. With max_neighbors=None they are
+    row-order invariant up to roundoff. Pair and point bootstrap and
+    leave-one-index-out are supported.
 
     For centered and uncentered Pearson, each bin accumulates the moments
     N, sum(x), sum(y), sum(x**2), sum(y**2), sum(x*y). This requires memory
@@ -2956,7 +3084,7 @@ def correfitpool(
     max_distance, bin_size : float
         Maximum retained separation and equal-width lag bin size.
     correlation_type : {'pearsonr', 'uncentered pearsonr', 'spearman'}
-        Correlation estimator applied to the combined within-group pair samples.
+        Symmetric auto-correlation estimator applied to combined within-group pairs.
     model_type : str
         Model name in `CORRELATION_MODELS`.
     weight_fn : str or None, default None
@@ -3038,7 +3166,7 @@ def correfitpool(
         raise ValueError("Unknown distance_type.")
 
     correlation_type = str(correlation_type).lower().strip()
-    if correlation_type not in ("pearsonr", "uncentered pearsonr", "spearman"):
+    if correlation_type not in _CORRELATION_TYPES:
         raise ValueError("Unknown correlation_type.")
     if model_type not in CORRELATION_MODELS:
         raise ValueError(f"Invalid model_type: {model_type}")
@@ -3058,15 +3186,11 @@ def correfitpool(
     nmax = int(np.ceil(float(max_distance) / float(bin_size)))
     h_full = _make_lag_axis(nmax, bin_size, lag_repr=lag_repr)
     counts = np.zeros(nmax, dtype=np.int64)
-    if correlation_type == "spearman":
+    if correlation_type in _SYMMETRIC_PEARSON:
+        symmetric = _SymmetricPearsonBins(nmax)
+    elif correlation_type == "spearman":
         source_parts = [[] for _ in range(nmax)]
         target_parts = [[] for _ in range(nmax)]
-    else:
-        sum_x = np.zeros(nmax, dtype=np.float64)
-        sum_y = np.zeros(nmax, dtype=np.float64)
-        sum_x2 = np.zeros(nmax, dtype=np.float64)
-        sum_y2 = np.zeros(nmax, dtype=np.float64)
-        sum_xy = np.zeros(nmax, dtype=np.float64)
 
     groups = df.groupby(index_col, sort=False, observed=True, dropna=True)
     group_iter = tqdm(groups, total=groups.ngroups, desc="Pooling within-group pairs") if show_progress else groups
@@ -3098,43 +3222,25 @@ def correfitpool(
             )
             counts += np.bincount(bin_idx, minlength=nmax)
 
-            if correlation_type == "spearman":
+            if correlation_type in _SYMMETRIC_PEARSON:
+                symmetric.add(bin_idx, x, y)
+            elif correlation_type == "spearman":
                 for k in np.unique(bin_idx):
                     mask = bin_idx == k
                     source_parts[k].append(x[mask])
                     target_parts[k].append(y[mask])
-            else:
-                sum_x += np.bincount(bin_idx, weights=x, minlength=nmax)
-                sum_y += np.bincount(bin_idx, weights=y, minlength=nmax)
-                sum_x2 += np.bincount(bin_idx, weights=x*x, minlength=nmax)
-                sum_y2 += np.bincount(bin_idx, weights=y*y, minlength=nmax)
-                sum_xy += np.bincount(bin_idx, weights=x*y, minlength=nmax)
 
     if not np.any(counts):
         raise ValueError("No valid within-group spatial pairs were found within max_distance.")
 
     rho_full = np.full(nmax, np.nan, dtype=np.float64)
-    if correlation_type == "spearman":
+    if correlation_type in _SYMMETRIC_PEARSON:
+        rho_full = symmetric.correlation(correlation_type)
+    elif correlation_type == "spearman":
         for k in np.flatnonzero(counts >= 3):
             x = np.concatenate(source_parts[k])
             y = np.concatenate(target_parts[k])
-            rho_full[k] = spearmanr_bin(x, y)
-    else:
-        with np.errstate(divide="ignore", invalid="ignore"):
-            if correlation_type == "pearsonr":
-                dx = sum_x2 - sum_x * sum_x / counts
-                dy = sum_y2 - sum_y * sum_y / counts
-                numerator = sum_xy - sum_x * sum_y / counts
-                tol_x = 64.0 * np.finfo(float).eps * np.maximum(sum_x2, 1.0)
-                tol_y = 64.0 * np.finfo(float).eps * np.maximum(sum_y2, 1.0)
-                valid = (counts >= 3) & (dx > tol_x) & (dy > tol_y)
-                rho_full[valid] = numerator[valid] / np.sqrt(dx[valid] * dy[valid])
-            else:
-                denom = np.sqrt(sum_x2 * sum_y2)
-                valid = (counts >= 3) & np.isfinite(denom) & (denom > 0)
-                rho_full[valid] = sum_xy[valid] / denom[valid]
-        finite = np.isfinite(rho_full)
-        rho_full[finite] = np.clip(rho_full[finite], -1.0, 1.0)
+            rho_full[k] = _symmetric_spearman(x, y)
 
     fit = _fit_correlation_from_binned_data(
         h_full, counts, rho_full,
@@ -3254,38 +3360,35 @@ def _bootstrap_correfitpool(
         d_all = np.concatenate(distances)
         x_all = np.concatenate(sources)
         y_all = np.concatenate(targets)
-        corr_fn = {"pearsonr": pearsonr_cen,
-                   "uncentered pearsonr": pearsonr_uncen,
-                   "spearman": spearmanr_bin}[correlation_type]
+        corr_fn = _auto_correlation_function(correlation_type)
 
     # Stream pooled Pearson moments once. For leave-one-index-out we subtract
     # each group's moments, avoiding O(n_groups**2) neighbour searches.
-    if method == "index" and correlation_type != "spearman":
-        per_group_stats = []
-        totals = np.zeros((6, nmax), dtype=float)
+    if method == "index" and correlation_type in _SYMMETRIC_PEARSON:
+        import copy
+        group_moments = []
         for _, part in groups:
-            moments = np.zeros((6, nmax), dtype=float)
+            moments = _SymmetricPearsonBins(nmax)
             vals = part[values_col].to_numpy(float)
             coords = part[list(coord_cols)].to_numpy(float)
-            valid = np.isfinite(coords).all(axis=1)
-            if np.count_nonzero(valid) >= 2:
-                vals, coords = vals[valid], coords[valid]
+            good = np.isfinite(coords).all(axis=1)
+            if np.count_nonzero(good) >= 2:
+                vals, coords = vals[good], coords[good]
                 for i, j, dist in _iter_unique_balltree_pairs(
                     coords, distance_type, max_distance, bin_size,
-                    balltree_leaf_size=balltree_leaf_size,
-                    max_neighbors=max_neighbors, query_chunk_size=query_chunk_size,
+                    balltree_leaf_size=balltree_leaf_size, max_neighbors=max_neighbors,
+                    query_chunk_size=query_chunk_size,
                 ):
-                    x, y = vals[i], vals[j]
-                    good = np.isfinite(x) & np.isfinite(y)
-                    if not np.any(good):
-                        continue
-                    x, y = x[good], y[good]
-                    idx = np.minimum(np.floor(dist[good]/bin_size).astype(np.intp), nmax-1)
-                    moments[0] += np.bincount(idx, minlength=nmax)
-                    for row, weights in enumerate((x, y, x*x, y*y, x*y), start=1):
-                        moments[row] += np.bincount(idx, weights=weights, minlength=nmax)
-            per_group_stats.append(moments)
-            totals += moments
+                    idx = np.minimum(np.floor(dist/bin_size).astype(np.intp), nmax-1)
+                    moments.add(idx, vals[i], vals[j])
+            group_moments.append(moments)
+        prefix = [_SymmetricPearsonBins(nmax)]
+        for moments in group_moments:
+            prefix.append(copy.deepcopy(prefix[-1]).merge(moments))
+        suffix = [_SymmetricPearsonBins(nmax)]
+        for moments in reversed(group_moments):
+            suffix.append(copy.deepcopy(suffix[-1]).merge(moments))
+        suffix.reverse()
 
     common_kwargs = dict(
         values_col=values_col, index_col=index_col, coord_cols=coord_cols,
@@ -3315,32 +3418,17 @@ def _bootstrap_correfitpool(
                     correlation_type=correlation_type,
                 )
                 _, _, _, pfit, r2w, r2o = fit
-            elif method == "index" and correlation_type != "spearman":
-                sums = totals - per_group_stats[int(picks[k])]
-                cnt, sx, sy, sx2, sy2, sxy = sums
-                raw = np.full(nmax, np.nan)
-                with np.errstate(invalid="ignore", divide="ignore"):
-                    if correlation_type == "pearsonr":
-                        vx = sx2 - sx*sx/cnt
-                        vy = sy2 - sy*sy/cnt
-                        cov = sxy - sx*sy/cnt
-                        tx = 64*np.finfo(float).eps*np.maximum(sx2, 1.0)
-                        ty = 64*np.finfo(float).eps*np.maximum(sy2, 1.0)
-                        mask = (cnt >= 3) & (vx > tx) & (vy > ty)
-                        raw[mask] = cov[mask] / np.sqrt(vx[mask]*vy[mask])
-                    else:
-                        den = np.sqrt(sx2*sy2)
-                        mask = (cnt >= 3) & np.isfinite(den) & (den > 0)
-                        raw[mask] = sxy[mask]/den[mask]
-                raw[np.isfinite(raw)] = np.clip(raw[np.isfinite(raw)], -1.0, 1.0)
+            elif method == "index" and correlation_type in _SYMMETRIC_PEARSON:
+                omitted_idx = int(picks[k])
+                moments = copy.deepcopy(prefix[omitted_idx]).merge(suffix[omitted_idx+1])
+                raw = moments.correlation(correlation_type)
                 rho_boot[k] = raw
-                fit = _fit_correlation_from_binned_data(
-                    h_full, cnt, raw, model_type=model_type, weight_fn=weight_fn,
-                    weight_params=weight_params, xmax_factor=xmax_factor,
-                    fix_alpha=fix_alpha, plot=False, bin_size=bin_size,
-                    max_distance=max_distance, correlation_type=correlation_type,
+                _, _, _, pfit, r2w, r2o = _fit_correlation_from_binned_data(
+                    h_full, moments.n, raw, model_type=model_type, weight_fn=weight_fn,
+                    weight_params=weight_params, xmax_factor=xmax_factor, fix_alpha=fix_alpha,
+                    plot=False, bin_size=bin_size, max_distance=max_distance,
+                    correlation_type=correlation_type,
                 )
-                _, _, _, pfit, r2w, r2o = fit
             else:
                 if method == "point":
                     pieces = [part.iloc[rng.integers(len(part), size=len(part))]
@@ -3938,6 +4026,8 @@ def crosscorrefit(
     values2 = np.asarray(values2, dtype=float).ravel()
     coords = np.asarray(coordinates, dtype=float)
     correlation_type = str(correlation_type).lower().strip()
+    if correlation_type not in _CORRELATION_TYPES:
+        raise ValueError("Unknown correlation_type.")
 
     if values1.shape != values2.shape:
         raise ValueError("values1 and values2 must have the same shape.")
@@ -3961,6 +4051,7 @@ def crosscorrefit(
             balltree_leaf_size=balltree_leaf_size,
             max_neighbors=max_neighbors,
             query_chunk_size=query_chunk_size,
+            symmetric_auto=False,
         )
         n_full = n_matrix[:, 0, 1]
         rho_full = rho_matrix[:, 0, 1]
@@ -4224,6 +4315,8 @@ def multicrosscorrefit(
             "'euclidean', or 'angular'."
         )
 
+    if str(correlation_type).lower().strip() not in _CORRELATION_TYPES:
+        raise ValueError("Unknown correlation_type.")
     values = df[values_cols].to_numpy(dtype=float)
     h_full, count_matrices, rho_matrices = _stream_correlation_matrix(
         values,
@@ -4458,7 +4551,8 @@ def correfitdirect(
 
     The ``index`` and ``pool`` modes never create cross-field pairs. Pearson
     and uncentred Pearson use exact streamed pair moments; pooled Spearman
-    retains all within-bin values for exact global ranking. ``fix_alpha=False``
+    retains all within-bin values for exact global ranking. Both Pearson estimators use common endpoint moments for undirected axes.
+    ``fix_alpha=False``
     fits a positive-lag correlation scale; the same-observation correlation
     remains one. ``xmax_factor=None`` leaves the upper range bound open.
 
@@ -4544,7 +4638,7 @@ def indicator_correfit(values, coordinates, *, category=None, threshold=None,
                       threshold_operator='le', weights=None, **corr_kwargs):
     """Estimate a binary indicator correlogram with the existing ``correfit``.
 
-    Specify exactly one category or threshold (``<=`` or ``>``). The original
+    Specify exactly one category or threshold (``<=`` or ``>``). The symmetric endpoint
     Pearson estimator, covariance models, two-panel figure and six-value
     return structure are preserved. The binary proportion and natural sill
     ``p*(1-p)`` are attached to ``params['indicator']``.
@@ -4577,7 +4671,7 @@ def indicator_correfit(values, coordinates, *, category=None, threshold=None,
     options = dict(corr_kwargs)
     if options.get('fit_method') not in (None, 'ols', 'wls'):
         raise ValueError('Gaussian likelihood is not an exact indicator likelihood.')
-    if options.get('correlation_type', 'pearsonr') != 'pearsonr':
+    if options.get('correlation_type', 'pearsonr') not in ('pearsonr',):
         raise ValueError('Indicator correlograms use centred Pearson correlation.')
     options.setdefault('correlation_type', 'pearsonr')
     options.setdefault('model_type', 'exponential')

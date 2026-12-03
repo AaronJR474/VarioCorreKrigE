@@ -14,6 +14,7 @@ from VarioCorreKrigE.krig_utils import (
     _resolve_model_theta,
     _resolve_correlation_components,
     _resolve_variogram_components,
+    _checked_prediction_variance,
 )
 from VarioCorreKrigE.variofit import VARIOGRAM_MODELS
 from VarioCorreKrigE.correfit import CORRELATION_MODELS
@@ -1877,7 +1878,8 @@ def _run_ordinary_cokriging_core(
                                    name='secondary_error_var')
 
     from VarioCorreKrigE.krig_utils import _gaussian_error_covariance
-    extra_error = _gaussian_error_covariance(None,nz+ny,error_cov=obs_error_cov)
+    extra_error = (None if obs_error_cov is None else
+                   _gaussian_error_covariance(None,nz+ny,error_cov=obs_error_cov))
 
     use_local_z = (max_neighbors_primary is not None) and (int(max_neighbors_primary) < nz)
     use_local_y = (max_neighbors_secondary is not None) and (int(max_neighbors_secondary) < ny)
@@ -1887,7 +1889,8 @@ def _run_ordinary_cokriging_core(
         if assemble_conditioning_fn is None or assemble_rhs_fn is None:
             K, k0, sigma2_primary = assemble_system_fn(Xz, Xy, XT)
             _add_cokriging_errors(K, vz, vy)
-            K += extra_error
+            if extra_error is not None:
+                K += extra_error
             Wt, mu = _solve_ordinary_cokriging_system(
                 K,
                 k0,
@@ -1900,9 +1903,9 @@ def _run_ordinary_cokriging_core(
             wy = W[:, nz:]
 
             est_work = (wz @ z) + (wy @ y)
-            var_work = np.maximum(
+            var_work = _checked_prediction_variance(
                 sigma2_primary - np.einsum("ij,ij->i", W, k0.T) - mu,
-                0.0,
+                sigma2_primary,
             )
 
             if standardize:
@@ -1918,7 +1921,8 @@ def _run_ordinary_cokriging_core(
 
         K, sigma2_primary = assemble_conditioning_fn(Xz, Xy)
         _add_cokriging_errors(K, vz, vy)
-        K += extra_error
+        if extra_error is not None:
+            K += extra_error
         cf = _factor_cokriging_matrix(
             K,
             check_positive_definite=check_positive_definite,
@@ -1955,9 +1959,9 @@ def _run_ordinary_cokriging_core(
             wy_b = W[:, nz:]
 
             est_work_b = (wz_b @ z) + (wy_b @ y)
-            var_work_b = np.maximum(
+            var_work_b = _checked_prediction_variance(
                 sigma2_primary - np.einsum("ij,ij->i", W, k0.T) - mu,
-                0.0,
+                sigma2_primary,
             )
 
             if standardize:
@@ -2030,7 +2034,8 @@ def _run_ordinary_cokriging_core(
         K, k0, sigma2_primary = assemble_system_fn(Xz_loc, Xy_loc, XT_j)
         _add_cokriging_errors(K, vz[idx_z], vy[idx_y])
         local_pos = np.r_[idx_z, nz + idx_y]
-        K += extra_error[np.ix_(local_pos, local_pos)]
+        if extra_error is not None:
+            K += extra_error[np.ix_(local_pos, local_pos)]
         Wt, mu = _solve_ordinary_cokriging_system(
             K, k0, check_positive_definite=check_positive_definite,
             n_primary=idx_z.size, mean_constraints=mean_constraints,
@@ -2044,7 +2049,7 @@ def _run_ordinary_cokriging_core(
         wy = w[nloc_z:]
 
         est_work_j = (wz @ z_loc) + (wy @ y_loc)
-        var_work_j = max(sigma2_primary - float(w @ k0[:, 0]) - mu_j, 0.0)
+        var_work_j = _checked_prediction_variance(sigma2_primary - float(w @ k0[:, 0]) - mu_j, sigma2_primary)
 
         if standardize:
             est[j] = mu_z + sd_z * est_work_j
@@ -5517,7 +5522,8 @@ def _run_simple_cokriging_core(
                                    name='secondary_error_var')
 
     from VarioCorreKrigE.krig_utils import _gaussian_error_covariance
-    extra_error = _gaussian_error_covariance(None,nz+ny,error_cov=obs_error_cov)
+    extra_error = (None if obs_error_cov is None else
+                   _gaussian_error_covariance(None,nz+ny,error_cov=obs_error_cov))
 
     use_local_z = (max_neighbors_primary is not None) and (int(max_neighbors_primary) < nz)
     use_local_y = (max_neighbors_secondary is not None) and (int(max_neighbors_secondary) < ny)
@@ -5527,7 +5533,8 @@ def _run_simple_cokriging_core(
         if assemble_conditioning_fn is None or assemble_rhs_fn is None:
             K, k0, sigma2_primary = assemble_system_fn(Xz, Xy, XT)
             _add_cokriging_errors(K, vz, vy)
-            K += extra_error
+            if extra_error is not None:
+                K += extra_error
             Wt = _solve_sck_system(K, k0, check_positive_definite=check_positive_definite)
 
             W = Wt.T
@@ -5535,9 +5542,9 @@ def _run_simple_cokriging_core(
             wy = W[:, nz:]
 
             est_std = mz + (wz @ (z - mz)) + (wy @ (y - my))
-            var_std = np.maximum(
+            var_std = _checked_prediction_variance(
                 sigma2_primary - np.einsum("ij,ij->i", W, k0.T),
-                0.0,
+                sigma2_primary,
             )
 
             if standardize:
@@ -5553,7 +5560,8 @@ def _run_simple_cokriging_core(
 
         K, sigma2_primary = assemble_conditioning_fn(Xz, Xy)
         _add_cokriging_errors(K, vz, vy)
-        K += extra_error
+        if extra_error is not None:
+            K += extra_error
         cf = _factor_cokriging_matrix(
             K,
             check_positive_definite=check_positive_definite,
@@ -5589,9 +5597,9 @@ def _run_simple_cokriging_core(
             wy_b = W[:, nz:]
 
             est_std_b = mz + (wz_b @ (z - mz)) + (wy_b @ (y - my))
-            var_std_b = np.maximum(
+            var_std_b = _checked_prediction_variance(
                 sigma2_primary - np.einsum("ij,ij->i", W, k0.T),
-                0.0,
+                sigma2_primary,
             )
 
             if standardize:
@@ -5667,7 +5675,8 @@ def _run_simple_cokriging_core(
         K, k0, sigma2_primary = assemble_system_fn(Xz_loc, Xy_loc, XT_j)
         _add_cokriging_errors(K, vz[idx_z], vy[idx_y])
         local_pos = np.r_[idx_z, nz + idx_y]
-        K += extra_error[np.ix_(local_pos, local_pos)]
+        if extra_error is not None:
+            K += extra_error[np.ix_(local_pos, local_pos)]
         Wt = _solve_sck_system(K, k0, check_positive_definite=check_positive_definite)
 
         w = Wt[:, 0]
@@ -5676,7 +5685,7 @@ def _run_simple_cokriging_core(
         wy = w[nloc_z:]
 
         est_std_j = mz + (wz @ (z_loc - mz)) + (wy @ (y_loc - my))
-        var_std_j = max(sigma2_primary - float(w @ k0[:, 0]), 0.0)
+        var_std_j = _checked_prediction_variance(sigma2_primary - float(w @ k0[:, 0]), sigma2_primary)
 
         if standardize:
             est[j] = mu_z + sd_z * est_std_j
@@ -6369,17 +6378,17 @@ def simple_collocated_cokriging(
 
             if standardize:
                 est_work_b = wz_b @ z + wy_b * y0[j0:j1]
-                var_work_b = np.maximum(
+                var_work_b = _checked_prediction_variance(
                     1.0 - np.einsum("ij,ij->j", wz_t, rz0_b) - wy_b * float(rho0),
-                    0.0,
+                    1.0,
                 )
                 est[j0:j1] = mu_z + sd_z * est_work_b
                 var[j0:j1] = (sd_z ** 2) * var_work_b
             else:
                 est[j0:j1] = mz + wz_b @ (z - mz) + wy_b * (y0[j0:j1] - my)
-                var[j0:j1] = np.maximum(
+                var[j0:j1] = _checked_prediction_variance(
                     1.0 - np.einsum("ij,ij->j", wz_t, rz0_b) - wy_b * float(rho0),
-                    0.0,
+                    1.0,
                 )
 
             if return_weights:
@@ -6429,13 +6438,13 @@ def simple_collocated_cokriging(
 
         if standardize:
             est_work = wz @ z[idx_z] + wy * y0[j]
-            var_work = max(1.0 - float(w @ r), 0.0)
+            var_work = _checked_prediction_variance(1.0 - float(w @ r), 1.0)
 
             est[j] = mu_z + sd_z * est_work
             var[j] = (sd_z ** 2) * var_work
         else:
             est[j] = mz + wz @ (z[idx_z] - mz) + wy * (y0[j] - my)
-            var[j] = max(1.0 - float(w @ r), 0.0)
+            var[j] = _checked_prediction_variance(1.0 - float(w @ r), 1.0)
 
         if return_weights:
             wz_full[j] = (idx_z.copy(), wz.copy())
@@ -6837,9 +6846,9 @@ def intrinsic_collocated_cokriging(
 
             if standardize:
                 est_work_b = wz_b @ z + wy_b @ y + wyc_b * y0[j0:j1]
-                var_work_b = np.maximum(
+                var_work_b = _checked_prediction_variance(
                     1.0 - np.einsum("ij,ij->j", wtop_t, b0) - wyc_b * float(rho0),
-                    0.0,
+                    1.0,
                 )
                 est[j0:j1] = mu_z + sd_z * est_work_b
                 var[j0:j1] = (sd_z ** 2) * var_work_b
@@ -6850,9 +6859,9 @@ def intrinsic_collocated_cokriging(
                     + wy_b @ (y - my)
                     + wyc_b * (y0[j0:j1] - my)
                 )
-                var[j0:j1] = np.maximum(
+                var[j0:j1] = _checked_prediction_variance(
                     1.0 - np.einsum("ij,ij->j", wtop_t, b0) - wyc_b * float(rho0),
-                    0.0,
+                    1.0,
                 )
 
             if return_weights:
@@ -6923,7 +6932,7 @@ def intrinsic_collocated_cokriging(
 
         if standardize:
             est_work = wz @ z[idx_z] + wy @ y[idx_y] + wyc * y0[j]
-            var_work = max(1.0 - float(w @ r), 0.0)
+            var_work = _checked_prediction_variance(1.0 - float(w @ r), 1.0)
 
             est[j] = mu_z + sd_z * est_work
             var[j] = (sd_z ** 2) * var_work
@@ -6934,7 +6943,7 @@ def intrinsic_collocated_cokriging(
                 + wy @ (y[idx_y] - my)
                 + wyc * (y0[j] - my)
             )
-            var[j] = max(1.0 - float(w @ r), 0.0)
+            var[j] = _checked_prediction_variance(1.0 - float(w @ r), 1.0)
 
         if return_weights:
             if use_local_z:
@@ -7616,9 +7625,9 @@ def ordinary_collocated_cokriging(
             wz_b = wz_t.T
 
             est_work_b = wz_b @ z + wy_b * y0[j0:j1]
-            var_work_b = np.maximum(
+            var_work_b = _checked_prediction_variance(
                 1.0 - np.einsum("ij,ij->j", wz_t, rz0_b) - wy_b * float(rho0) - mu_b,
-                0.0,
+                1.0,
             )
 
             if standardize:
@@ -7678,7 +7687,7 @@ def ordinary_collocated_cokriging(
         wy = w[-1]
 
         est_work = wz @ z[idx_z] + wy * y0[j]
-        var_work = max(1.0 - float(w @ r) - mu_j, 0.0)
+        var_work = _checked_prediction_variance(1.0 - float(w @ r) - mu_j, 1.0)
 
         if standardize:
             est[j] = mu_z + sd_z * est_work
@@ -8047,9 +8056,9 @@ def ordinary_intrinsic_collocated_cokriging(
             wy_b = W_b[:, nz:]
 
             est_work_b = wz_b @ z + wy_b @ y + wyc_b * y0[j0:j1]
-            var_work_b = np.maximum(
+            var_work_b = _checked_prediction_variance(
                 1.0 - np.einsum("ij,ij->j", wtop_t, b0) - wyc_b * float(rho0) - mu_b,
-                0.0,
+                1.0,
             )
 
             if standardize:
@@ -8129,7 +8138,7 @@ def ordinary_intrinsic_collocated_cokriging(
         wyc = w[-1]
 
         est_work = wz @ z[idx_z] + wy @ y[idx_y] + wyc * y0[j]
-        var_work = max(1.0 - float(w @ r) - mu_j, 0.0)
+        var_work = _checked_prediction_variance(1.0 - float(w @ r) - mu_j, 1.0)
 
         if standardize:
             est[j] = mu_z + sd_z * est_work

@@ -192,6 +192,15 @@ def pairwise_distances(
     X = np.asarray(coords, float)
     XT = np.asarray(targets, float)
 
+    if distance_type == "angular":
+        if X.ndim == 1:
+            X = X[:, None]
+        if XT.ndim == 1:
+            XT = XT[:, None]
+    if (X.ndim != 2 or XT.ndim != 2 or X.shape[1] != XT.shape[1]
+            or X.shape[1] == 0 or not len(X) or not len(XT)
+            or not np.isfinite(X).all() or not np.isfinite(XT).all()):
+        raise ValueError("coords and targets must be finite nonempty arrays with matching coordinate dimensions.")
     n = X.shape[0]
     m = XT.shape[0]
 
@@ -263,8 +272,8 @@ def pairwise_distances(
         if XT.ndim == 2 and XT.shape[1] != 1:
             raise ValueError("For distance_type='angular', targets must be 1D angles in degrees or shape (m,1).")
 
-        theta_obs = np.deg2rad(np.asarray(X, float).ravel())
-        theta_tar = np.deg2rad(np.asarray(XT, float).ravel())
+        theta_obs = np.mod(X.ravel(), 360.0)
+        theta_tar = np.mod(XT.ravel(), 360.0)
 
         D_nn = np.empty((n, n), dtype=float)
         D_nt = np.empty((n, m), dtype=float)
@@ -274,13 +283,13 @@ def pairwise_distances(
 
         for j0 in range(0, n, cc_n):
             j1 = min(n, j0 + cc_n)
-            cos_nn = np.cos(theta_obs[:, None] - theta_obs[None, j0:j1])
-            D_nn[:, j0:j1] = np.degrees(np.arccos(np.clip(cos_nn, -1.0, 1.0)))
+            delta = np.abs(theta_obs[:, None] - theta_obs[None, j0:j1])
+            D_nn[:, j0:j1] = np.minimum(delta, 360.0 - delta)
 
         for j0 in range(0, m, cc_m):
             j1 = min(m, j0 + cc_m)
-            cos_nt = np.cos(theta_obs[:, None] - theta_tar[None, j0:j1])
-            D_nt[:, j0:j1] = np.degrees(np.arccos(np.clip(cos_nt, -1.0, 1.0)))
+            delta = np.abs(theta_obs[:, None] - theta_tar[None, j0:j1])
+            D_nt[:, j0:j1] = np.minimum(delta, 360.0 - delta)
 
         return D_nn, D_nt
 
@@ -699,6 +708,79 @@ def _observation_error_variances(error_var, n, *, name="obs_error_var"):
     return arr
 
 
+def _validate_isotropic_covariance_theta(theta, model_type, model_family):
+    """Reject invalid covariance parameters before evaluating prediction kernels."""
+    t = np.asarray(theta, dtype=float)
+    shaped = model_type in ("powered_exponential", "matern")
+    expected = (4 if shaped else 3) if model_family == "variogram" else (3 if shaped else 2)
+    if t.shape != (expected,) or not np.isfinite(t).all():
+        raise ValueError(f"{model_type} requires {expected} finite {model_family} parameters.")
+    if t[0] <= 0:
+        raise ValueError("Covariance range or angular scale must be positive.")
+    if model_family == "variogram":
+        if t[1] < 0 or t[-1] < 0:
+            raise ValueError("Partial sill and nugget must be nonnegative.")
+        shape = t[2] if shaped else None
+    else:
+        if not 0 <= t[-1] <= 1:
+            raise ValueError("Correlation alpha must lie in [0, 1].")
+        shape = t[1] if shaped else None
+    if model_type == "powered_exponential" and not 0 < shape <= 2:
+        raise ValueError("Powered-exponential beta must lie in (0, 2].")
+    if model_type == "matern" and shape <= 0:
+        raise ValueError("Matern smoothness must be positive.")
+
+
+def _validate_kriging_inputs(values, coords, targets, distance_type, max_neighbors,
+                             target_type, same_observation_indices, future_error_var,
+                             obs_error_cov):
+    """Validate full inputs before any local subsetting."""
+    y = np.asarray(values, float).ravel()
+    X, T = np.asarray(coords, float), np.asarray(targets, float)
+    if distance_type == "angular":
+        X = X[:, None] if X.ndim == 1 else X
+        T = T[:, None] if T.ndim == 1 else T
+    if (X.ndim != 2 or T.ndim != 2 or X.shape[1] != T.shape[1]
+            or not len(y) or not len(T) or len(X) != len(y)
+            or not np.isfinite(y).all() or not np.isfinite(X).all()
+            or not np.isfinite(T).all()):
+        raise ValueError("values, coords and targets must have compatible finite nonempty shapes.")
+    if max_neighbors is not None and (int(max_neighbors) != max_neighbors or int(max_neighbors) < 1):
+        raise ValueError("max_neighbors must be a positive integer or None.")
+    typ = str(target_type).lower()
+    if typ not in ("new", "same", "smooth", "future"):
+        raise ValueError("target_type must be 'new', 'same', 'smooth' or 'future'.")
+    if typ == "same":
+        ii = np.asarray(same_observation_indices)
+        if (ii.shape != (len(T),) or not np.issubdtype(ii.dtype, np.integer)
+                or np.any(ii < 0) or np.any(ii >= len(X))):
+            raise ValueError("same_observation_indices must contain one valid integer index per target.")
+        if not np.array_equal(X[ii], T):
+            raise ValueError("Identity targets must have exactly the corresponding observation coordinates.")
+    elif same_observation_indices is not None:
+        raise ValueError("same_observation_indices is only meaningful for target_type='same'.")
+    if future_error_var is not None:
+        if typ != "future":
+            raise ValueError("future_error_var applies only to target_type='future'.")
+        _observation_error_variances(future_error_var, len(T), name="future_error_var")
+    if obs_error_cov is not None:
+        _gaussian_error_covariance(None, len(X), error_cov=obs_error_cov)
+    return y, X, T, typ
+
+
+def _checked_prediction_variance(variance, marginal_variance):
+    """Clip roundoff only; materially negative prediction variance is invalid."""
+    v = np.asarray(variance, dtype=float)
+    scale = np.maximum(np.abs(np.asarray(marginal_variance, dtype=float)),
+                       np.finfo(float).tiny)
+    if not np.isfinite(v).all() or np.any(v < -1.e-8 * scale):
+        raise np.linalg.LinAlgError(
+            "Invalid prediction variance; check covariance admissibility, "
+            "kernel parameters, observation error and numerical conditioning."
+        )
+    return np.maximum(v, 0.0)
+
+
 def build_covariance_nn_nt(
     coords: np.ndarray,
     targets: np.ndarray,
@@ -759,6 +841,10 @@ def build_covariance_nn_nt(
     variance concerns the spatial field, not a future noisy measurement.
     """
 
+    if not np.isfinite(jitter) or jitter < 0:
+        raise ValueError("jitter must be finite and nonnegative.")
+    if model_family not in ("variogram", "correlation"):
+        raise ValueError("model_family must be 'variogram' or 'correlation'")
     if isinstance(params, dict) and ('spatial_dim' in params or 'structures' in params):
         if theta is not None:
             raise ValueError('For anisotropic models supply params, not theta.')
@@ -788,10 +874,13 @@ def build_covariance_nn_nt(
             raise ValueError(f"Unknown variogram model_type: {model_type}")
         model_fn = VARIOGRAM_MODELS[model_type]
 
+        if params is None and theta is not None:
+            _validate_isotropic_covariance_theta(np.asarray(theta, float).ravel(), model_type, model_family)
         theta_eff, c0, b, sigma2_used = _resolve_variogram_components(
             theta=theta, params=params, model_type=model_type
         )
 
+        _validate_isotropic_covariance_theta(theta_eff, model_type, model_family)
         G_nn = model_fn(D_nn, *theta_eff)
         G_nt = model_fn(D_nt, *theta_eff)
 
@@ -811,6 +900,7 @@ def build_covariance_nn_nt(
                 params=params, sigma2=sigma2
             )
         else:
+            _validate_isotropic_covariance_theta(theta_eff, model_type, model_family)
             if model_type in ("spherical", "exponential", "gaussian", "cubic"):
                 alpha = float(theta_eff[1])
             elif model_type == "powered_exponential":
@@ -844,6 +934,7 @@ def build_covariance_nn_nt(
         else:
             raise ValueError(f"Unknown correlation model_type: {model_type}")
 
+        _validate_isotropic_covariance_theta(theta_eff, model_type, model_family)
         R_nn = model_fn(D_nn, *theta_eff)
         R_nt = model_fn(D_nt, *theta_eff)
 
@@ -1095,6 +1186,9 @@ def build_gaussian_covariance_blocks(coords, targets, *, model_family, model_typ
     """
     X = np.asarray(coords, float)
     XT = np.asarray(targets, float)
+    if distance_type == "angular":
+        X = X[:, None] if X.ndim == 1 else X
+        XT = XT[:, None] if XT.ndim == 1 else XT
     if X.ndim != 2 or XT.ndim != 2 or X.shape[1] != XT.shape[1]:
         raise ValueError("coords and targets must be 2D arrays of matching spatial dimension.")
     n, m = len(X), len(XT)
@@ -1122,8 +1216,9 @@ def build_gaussian_covariance_blocks(coords, targets, *, model_family, model_typ
     elif typ == "same":
         if same_observation_indices is None:
             raise ValueError("target_type='same' requires same_observation_indices.")
-        ii = np.asarray(same_observation_indices, dtype=int)
-        if ii.shape != (m,) or np.any(ii < 0) or np.any(ii >= n):
+        ii = np.asarray(same_observation_indices)
+        if (ii.shape != (m,) or not np.issubdtype(ii.dtype, np.integer)
+                or np.any(ii < 0) or np.any(ii >= n)):
             raise ValueError("same_observation_indices must contain one valid observation index per target.")
         if not np.allclose(X[ii], XT, rtol=0, atol=0):
             raise ValueError("Identity targets must have exactly the corresponding observation coordinates.")
@@ -1164,11 +1259,182 @@ def _build_kriging_matrices(coords, targets, *, model_family, model_type,
             projection=projection,jitter=jitter,chunk_cols=chunk_cols,
             obs_error_var=obs_error_var)
         return K,C,np.full(len(targets),variance)
-    K,C,T = build_gaussian_covariance_blocks(
-        coords,targets,model_family=model_family,model_type=model_type,
-        theta=theta,params=params,sigma2=sigma2,distance_type=distance_type,
-        projection=projection,obs_error_var=obs_error_var,
-        obs_error_cov=obs_error_cov,target_type=target_type,
-        same_observation_indices=same_observation_indices,
-        future_error_var=future_error_var,jitter=jitter)
-    return K,C,np.diag(T).copy()
+    X, XT = np.asarray(coords, float), np.asarray(targets, float)
+    if distance_type == "angular":
+        X, XT = X.reshape(-1, 1) if X.ndim == 1 else X, XT.reshape(-1, 1) if XT.ndim == 1 else XT
+    typ = str(target_type).lower()
+    if typ not in ("new", "same", "smooth", "future"):
+        raise ValueError("target_type must be 'new', 'same', 'smooth' or 'future'.")
+    common = dict(model_family=model_family, model_type=model_type, theta=theta,
+                  params=params, sigma2=sigma2, distance_type=distance_type,
+                  projection=projection, jitter=0.0, chunk_cols=chunk_cols)
+    K, C, total = build_covariance_nn_nt(X, XT, **common)
+    n, m = len(X), len(XT)
+    _, independent, _ = build_covariance_nn_nt(XT[:1], XT[:1], **common)
+    nugget = total - independent[0, 0]
+    if nugget < -1.e-10 * max(1.0, abs(total)):
+        raise ValueError("The model implies a negative nugget variance.")
+    nugget = max(0., nugget)
+    variance = np.full(m, total, dtype=float)
+    if typ == "smooth":
+        variance -= nugget
+    if typ == "same":
+        if same_observation_indices is None:
+            raise ValueError("target_type='same' requires same_observation_indices.")
+        raw = np.asarray(same_observation_indices)
+        if (raw.shape != (m,) or not np.issubdtype(raw.dtype, np.integer)
+                or np.any(raw < 0) or np.any(raw >= n)):
+            raise ValueError("same_observation_indices must contain one valid integer observation index per target.")
+        ii = raw.astype(int)
+        if not np.array_equal(X[ii], XT):
+            raise ValueError("Identity targets must have exactly the corresponding observation coordinates.")
+        C[ii, np.arange(m)] += nugget
+    elif same_observation_indices is not None:
+        raise ValueError("same_observation_indices is only meaningful for target_type='same'.")
+    if typ == "future":
+        variance += _observation_error_variances(future_error_var, m, name="future_error_var")
+    elif future_error_var is not None:
+        raise ValueError("future_error_var applies only to target_type='future'.")
+    K += _gaussian_error_covariance(obs_error_var, n, error_cov=obs_error_cov)
+    if not np.isfinite(jitter) or jitter < 0:
+        raise ValueError("jitter must be finite and nonnegative.")
+    K[np.diag_indices_from(K)] += float(jitter) * max(total, 1.)
+    return K, C, variance
+
+
+# -----------------------------------------------------------------------------
+# Linear spatial supports (block/change-of-support covariance)
+# -----------------------------------------------------------------------------
+
+def _support_coordinates(coordinates, name):
+    X = np.asarray(coordinates, float)
+    if X.ndim == 1:
+        X = X[:, None]
+    if X.ndim != 2 or not len(X) or not np.isfinite(X).all():
+        raise ValueError(f'{name} must be nonempty finite (n,d) coordinates.')
+    return X
+
+
+def _support_weights(weights, n, *, name):
+    """Rows are normalized quadrature or discrete averaging weights."""
+    if weights is None:
+        return np.eye(n)
+    W = np.asarray(weights, float)
+    if W.ndim == 1:
+        W = W[None, :]
+    if (W.ndim != 2 or W.shape[1]!=n or not len(W) or not np.isfinite(W).all()
+            or np.any(W<0) or not np.allclose(W.sum(axis=1),1.,rtol=0,atol=1e-10)):
+        raise ValueError(f'{name} must have nonnegative finite rows of length {n} summing to one.')
+    return W
+
+
+def _support_process_mask(kind, n, *, name):
+    """Independent point nugget is retained on nodes marked 'new'."""
+    k = np.asarray(kind)
+    if k.ndim == 0:
+        k = np.full(n, str(k))
+    if k.shape != (n,) or not np.isin(k, ['new','smooth']).all():
+        raise ValueError(f'{name} must be new/smooth or one such label per node.')
+    return k == 'new'
+
+
+def _support_model_covariance(X, T, common):
+    K, C, total = build_covariance_nn_nt(X,T,**common)
+    _, probe, _ = build_covariance_nn_nt(X[:1],X[:1],**common)
+    b = total - probe[0,0]
+    if b < -1e-10*max(abs(total),np.finfo(float).tiny):
+        raise ValueError('The model implies a negative nugget.')
+    return K,C,max(0.,b)
+
+
+def support_covariance(coordinates, *, weights=None, target_type='smooth',
+                       model_family='variogram', model_type='exponential', params=None,
+                       theta=None, sigma2=None, distance_type='euclidean', projection='WGS84',
+                       error_var=None, error_cov=None):
+    """Covariance of specified weighted supports, excluding point nugget by default.
+
+    Coordinate nodes are distinct process identities, even if colocated. Rows
+    sharing a node index share that same process value. For a continuous
+    spatial average use 'smooth'; for an average of discrete point values use
+    'new'. Per-node labels allow mixed smooth/discrete supports. Error is on
+    the support (row) scale and not added to each quadrature node.
+    """
+    X = _support_coordinates(coordinates,'coordinates')
+    W = _support_weights(weights,len(X),name='weights')
+    mask = _support_process_mask(target_type,len(X),name='target_type')
+    common = dict(model_family=model_family,model_type=model_type,params=params,
+                  theta=theta,sigma2=sigma2,distance_type=distance_type,projection=projection,jitter=0.)
+    K,_,b = _support_model_covariance(X,X[:1],common)
+    K.flat[::len(X)+1] -= b*(~mask)
+    C = W @ K @ W.T
+    C += _gaussian_error_covariance(error_var,len(W),error_cov=error_cov)
+    return 0.5*(C+C.T)
+
+
+def build_support_covariance_blocks(coords, targets, *, observation_weights=None,
+                                    target_weights=None, observation_type='new',
+                                    target_type='smooth', same_observation_indices=None,
+                                    model_family='variogram', model_type='exponential',
+                                    params=None, theta=None, sigma2=None,
+                                    distance_type='euclidean', projection='WGS84',
+                                    obs_error_var=None, obs_error_cov=None,
+                                    future_error_var=None, future_error_cov=None,
+                                    jitter=0., full_target_cov=False):
+    """Aggregate the point covariance to observation and prediction supports.
+
+    A and W have one row per support and one column per discretization node.
+    Observations default to discrete values, targets to smooth averages.
+    For a discrete identity target, same_observation_indices has one integer
+    per target node: -1 = new identity, otherwise an observation node index.
+    This permits shared process nuggets without inferring identity from location.
+    Error variances/covariances are on the aggregated support scale. Providing
+    future_error_* explicitly predicts a noisy support measurement.
+    Returns K, C_ot, target variances (or full covariance if requested).
+    Pointwise mode avoids constructing the full target-node covariance matrix.
+    """
+    X = _support_coordinates(coords,'coords'); T = _support_coordinates(targets,'targets')
+    if X.shape[1]!=T.shape[1]: raise ValueError('Support dimensions differ.')
+    A = _support_weights(observation_weights,len(X),name='observation_weights')
+    W = _support_weights(target_weights,len(T),name='target_weights')
+    mo = _support_process_mask(observation_type,len(X),name='observation_type')
+    mt = _support_process_mask(target_type,len(T),name='target_type')
+    common = dict(model_family=model_family,model_type=model_type,params=params,
+                  theta=theta,sigma2=sigma2,distance_type=distance_type,projection=projection,jitter=0.)
+    K, C, b = _support_model_covariance(X,T,common)
+    K.flat[::len(X)+1] -= b*(~mo)
+    ids = np.full(len(T),-1,dtype=int)
+    if same_observation_indices is not None:
+        ids = np.asarray(same_observation_indices)
+        if ids.shape!=(len(T),) or not np.issubdtype(ids.dtype,np.integer) or np.any(ids < -1) or np.any(ids>=len(X)):
+            raise ValueError('same_observation_indices must contain -1 or a valid observation-node index per target node.')
+        j = np.flatnonzero(ids>=0)
+        if not np.array_equal(X[ids[j]],T[j]) or not mo[ids[j]].all() or not mt[j].all():
+            raise ValueError('Identities require matching coordinates and discrete process nodes.')
+        C[ids[j],j] += b
+    K = A @ K @ A.T
+    K += _gaussian_error_covariance(obs_error_var,len(A),error_cov=obs_error_cov)
+    if not np.isfinite(jitter) or jitter<0: raise ValueError('jitter must be finite and nonnegative.')
+    K.flat[::len(A)+1] += jitter*max(1.,np.max(np.diag(K)))
+    Cot = A @ C @ W.T
+
+    def target_nodes(j):
+        M,_,_ = build_covariance_nn_nt(T[j],T[j[:1]],**common)
+        M.flat[::len(j)+1] -= b*(~mt[j])
+        ii = ids[j]
+        same = (ii[:,None]>=0) & (ii[:,None]==ii[None,:])
+        np.fill_diagonal(same,False)
+        M += b*same
+        return M
+
+    if full_target_cov:
+        Ctt = W @ target_nodes(np.arange(len(T))) @ W.T
+        Ctt += _gaussian_error_covariance(future_error_var,len(W),error_cov=future_error_cov)
+        return K,Cot,0.5*(Ctt+Ctt.T)
+    v = np.empty(len(W))
+    for i,w in enumerate(W):
+        j = np.flatnonzero(w)
+        v[i] = w[j] @ target_nodes(j) @ w[j]
+    v += _observation_error_variances(future_error_var,len(W),name='future_error_var')
+    if future_error_cov is not None:
+        v += np.diag(_gaussian_error_covariance(None,len(W),error_cov=future_error_cov))
+    return K,Cot,v

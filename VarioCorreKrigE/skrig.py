@@ -219,6 +219,11 @@ def simple_kriging(
     X  = np.asarray(coords, float)
     XT = np.asarray(targets, float)
 
+    from VarioCorreKrigE.krig_utils import _validate_kriging_inputs, _checked_prediction_variance
+    z, X, XT, target_type = _validate_kriging_inputs(
+        z, X, XT, distance_type, max_neighbors, target_type,
+        same_observation_indices, future_error_var, obs_error_cov)
+
     n = z.size
     m = XT.shape[0]
     lvm = isinstance(mean, str) and mean.lower() == "lvm"
@@ -275,7 +280,7 @@ def simple_kriging(
         sumw = W.sum(axis=1)
 
         est = (m_tar + W @ (z - m_obs)) if lvm else (W @ z + (1.0 - sumw) * mval)
-        var = np.clip(target_variance - np.einsum("ij,ij->i", W, C_nt.T), 0.0, None)
+        var = _checked_prediction_variance(target_variance - np.einsum("ij,ij->i", W, C_nt.T), target_variance)
 
         return (est, var, W) if return_weights else (est, var)
 
@@ -298,6 +303,12 @@ def simple_kriging(
     for j in range(m):
         idx = np.asarray(nn_ind[j], dtype=int)
 
+        if target_type == "same":
+            # A tied collocated neighbour must not displace the identified record.
+            global_id = int(same_observation_indices[j])
+            if global_id not in idx:
+                idx = idx.copy()
+                idx[-1] = global_id
         X_loc = X[idx]
         z_loc = z[idx]
 
@@ -348,7 +359,7 @@ def simple_kriging(
         w = cho_solve(cF, C_nt, check_finite=False).ravel()
 
         est[j] = (m_tar[j] + w @ (z_loc - m_obs[idx])) if lvm else (w @ z_loc + (1.0 - np.sum(w)) * mval)
-        var[j] = np.clip(target_variance[0] - (w @ C_nt[:, 0]), 0.0, None)
+        var[j] = _checked_prediction_variance(target_variance[0] - (w @ C_nt[:, 0]), target_variance[0])
 
         if return_weights:
             W_full[j, idx] = w
@@ -434,7 +445,8 @@ def simple_kriging_custom_corr(values, blocks_nn, blocks_nt, custom_kernel, thet
     sumw = W.sum(axis=1)
     # Est & Var
     est = (m_tar + W @ (z - m_obs)) if lvm else (W @ z + (1.0 - sumw) * mval)
-    var = np.clip(sigma2_used - np.einsum("ij,ij->i", W, C_nt.T), 0.0, None)
+    from .krig_utils import _checked_prediction_variance
+    var = _checked_prediction_variance(sigma2_used - np.einsum("ij,ij->i", W, C_nt.T), sigma2_used)
     return (est, var, W) if return_weights else (est, var)
 
 # Simple Kriging Function: Custom variogram
@@ -522,7 +534,8 @@ def simple_kriging_custom_vario(
     W = Wt.T
 
     est = (m_tar + W @ (z - m_obs)) if lvm else (W @ z + (1.0 - W.sum(axis=1)) * mval)
-    var = np.clip(sigma2 - np.einsum("ij,ij->i", W, C_nt.T), 0.0, None)
+    from .krig_utils import _checked_prediction_variance
+    var = _checked_prediction_variance(sigma2 - np.einsum("ij,ij->i", W, C_nt.T), sigma2)
 
     return (est, var, W) if return_weights else (est, var)
 

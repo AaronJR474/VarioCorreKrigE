@@ -1,20 +1,41 @@
+"""JAX covariance kernels and optional NumPyro Bayesian model fitting.
+
+The covariance kernels can be evaluated with JAX alone. Bayesian fitting
+requires the bayesmcmc extra, including the legacy ArviZ InferenceData API.
+"""
 from typing import Optional
 import numpy as np
 import pandas as pd
 from pyproj import Geod
-import xarray as xr
-import arviz as az
-import numpyro as numpyro
-import jax as jax
-jax.config.update("jax_enable_x64", True)
-import jax.numpy as jnp
-import numpyro.distributions as dist
-from numpyro.infer import MCMC, NUTS, Predictive, log_likelihood
 from scipy.special import logsumexp
-numpyro.enable_validation(True)
+import jax
+import jax.numpy as jnp
 
-# geographic pairwise distance and pairwise distance functions
-def geodesic_pairwise(X_src, X_dst, *, ellps="WGS84", return_az=False, chunk_cols=None):
+jax.config.update("jax_enable_x64", True)
+
+
+def _require_numpyro():
+    try:
+        import numpyro
+        import numpyro.distributions as dist
+    except ImportError as exc:
+        raise ImportError("Bayesian fitting requires VarioCorreKrigE[bayesmcmc].") from exc
+    return numpyro, dist
+
+
+def _require_arviz():
+    try:
+        import arviz as az
+    except ImportError as exc:
+        raise ImportError("Bayesian diagnostics require VarioCorreKrigE[bayesmcmc].") from exc
+    if int(az.__version__.split(".")[0]) >= 1 or not all(
+        hasattr(az, name) for name in ("from_numpyro", "loo", "compare")
+    ):
+        raise ImportError("Bayesian diagnostics require ArviZ < 1.0 (InferenceData API).")
+    return az
+
+
+def _geodesic_numpy(X_src, X_dst, *, ellps="WGS84", return_az=False, chunk_cols=None):
     """
     Geodesic pairwise distances between two sets of [lat, lon] points in degrees.
 
@@ -33,9 +54,9 @@ def geodesic_pairwise(X_src, X_dst, *, ellps="WGS84", return_az=False, chunk_col
 
     Returns
     -------
-    D_km : jax.Array, shape (n, m)
+    D_km : ndarray, shape (n, m)
         Pairwise geodesic distances in kilometres.
-    az : tuple[jax.Array, jax.Array] or None
+    az : tuple[ndarray, ndarray] or None
         Forward and back azimuth arrays if requested.
     """
     X_src = np.asarray(X_src, dtype=float)
@@ -57,7 +78,7 @@ def geodesic_pairwise(X_src, X_dst, *, ellps="WGS84", return_az=False, chunk_col
     geod = Geod(ellps=ellps)
 
     if chunk_cols is None or chunk_cols <= 0:
-        chunk_cols = m
+        chunk_cols = max(1, m)
 
     D_m = np.empty((n, m), dtype=float)
     if return_az:
@@ -80,11 +101,16 @@ def geodesic_pairwise(X_src, X_dst, *, ellps="WGS84", return_az=False, chunk_col
             fwd[:, j0:j1] = fwd_az
             back[:, j0:j1] = back_az
 
-    D_km = jnp.asarray(D_m / 1000.0)
-
+    D_km = D_m / 1000.0
     if return_az:
-        return D_km, (jnp.asarray(fwd), jnp.asarray(back))
+        return D_km, (fwd, back)
     return D_km, None
+
+
+def geodesic_pairwise(X_src, X_dst, *, ellps="WGS84", return_az=False, chunk_cols=None):
+    """Host-computed ellipsoidal distance (km), optionally forward/back azimuths."""
+    D, az = _geodesic_numpy(X_src, X_dst, ellps=ellps, return_az=return_az, chunk_cols=chunk_cols)
+    return jnp.asarray(D), None if az is None else tuple(jnp.asarray(a) for a in az)
 
 def pairwise_distances(
     coords: jnp.ndarray,
@@ -118,17 +144,24 @@ def pairwise_distances(
         - euclidean/cartesian: same units as input
         - angular: degrees
     """
-    X = jnp.asarray(coords, dtype=float)
     dt = str(distance_type).lower().strip()
+    X = jnp.asarray(coords, dtype=float)
 
     if dt == "geographic":
-        D_nn, _ = geodesic_pairwise(
-            np.asarray(X), np.asarray(X),
-            ellps=projection,
-            return_az=False,
-            chunk_cols=chunk_cols,
-        )
-        return D_nn
+        if X.ndim != 2 or X.shape[1] != 2 or not X.shape[0]:
+            raise ValueError("Geographic coordinates must have shape (n, 2), n > 0.")
+        # Geod is a host-side ellipsoidal calculation. Coordinates are fixed
+        # data in covariance inference; no derivatives with respect to them
+        # are supported. Preserve the exact metric under JIT rather than
+        # replacing it by a spherical approximation.
+        def _host_distance(x):
+            return _geodesic_numpy(x, x, ellps=projection,
+                                   chunk_cols=chunk_cols)[0].astype(x.dtype, copy=False)
+        if isinstance(X, jax.core.Tracer):
+            return jax.pure_callback(_host_distance,
+                jax.ShapeDtypeStruct((X.shape[0], X.shape[0]), X.dtype),
+                jax.lax.stop_gradient(X), vmap_method="sequential")
+        return jnp.asarray(_host_distance(np.asarray(X)), dtype=X.dtype)
 
     elif dt == "euclidean":
         diff = X[:, None, :] - X[None, :, :]
@@ -144,13 +177,17 @@ def pairwise_distances(
     elif dt == "angular":
         if X.ndim == 2 and X.shape[1] != 1:
             raise ValueError("For distance_type='angular', coords must be 1D or shape (n, 1).")
+        if X.ndim not in (1, 2):
+            raise ValueError("Angular coordinates must be 1D or shape (n, 1).")
         theta_deg = X.ravel()
-        theta_rad = jnp.deg2rad(theta_deg)
-        cos_d = jnp.cos(theta_rad[:, None] - theta_rad[None, :])
-        return jnp.degrees(jnp.arccos(jnp.clip(cos_d, -1.0, 1.0)))
+        theta_deg = jnp.mod(theta_deg, 360.0)
+        delta = jnp.abs(theta_deg[:, None] - theta_deg[None, :])
+        return jnp.minimum(delta, 360.0 - delta)
 
     else:
         raise ValueError("distance_type must be 'geographic', 'euclidean', 'cartesian', or 'angular'.")
+
+
 
 # correlation models
 # Model Exponential
@@ -172,7 +209,9 @@ def rhoPxp(X, r, beta, distance_type, projection="WGS84", chunk_cols=None, nugge
         projection=projection,
         chunk_cols=chunk_cols,
     )
-    K = jnp.exp(-3.0 * (distE / r) ** beta)
+    positive = distE > 0
+    scaled = jnp.where(positive, distE / r, 1.0)
+    K = jnp.exp(-3.0 * jnp.where(positive, scaled ** beta, 0.0))
     K = K.at[jnp.diag_indices(K.shape[0])].add(nugget)
     return K
 
@@ -192,6 +231,7 @@ def modelPXP(train_data, prior=None, distance_type="euclidean",
     This keeps the current powered-exponential kernel exactly consistent with
     the old rhoE/modelE formulation.
     """
+    numpyro, dist = _require_numpyro()
     data = _normalize_train_data(train_data)
     prior_dict = {} if prior is None else dict(prior)
 
@@ -364,6 +404,11 @@ def _normalize_train_data(train_data):
             idx_list = [idx]
 
     idx_list = [str(v) for v in idx_list]
+    if not idx_list or len(set(idx_list)) != len(idx_list):
+        raise ValueError("Provide at least one block and unique block IDs.")
+    if any(not len(xi) or not np.isfinite(np.asarray(xi)).all() or
+           not np.isfinite(np.asarray(zi)).all() for xi, zi in zip(X_list, z_list)):
+        raise ValueError("Training blocks must be nonempty and finite.")
 
     return {"X": X_list, "idx": idx_list, "z": z_list}
 
@@ -390,6 +435,7 @@ def _coerce_prior_dict(prior, param_names):
             "gamma2": {"alpha": 2.0, "beta": 2.0}
         }
     """
+    numpyro, dist = _require_numpyro()
     if prior is None:
         return {p: None for p in param_names}
 
@@ -430,6 +476,7 @@ def _make_prior_distribution(prior_cfg, default_dist):
         {"concentration1": a, "concentration0": b}
         {"distribution": "beta", "alpha": a, "beta": b}
     """
+    numpyro, dist = _require_numpyro()
     if prior_cfg is None:
         return default_dist
 
@@ -502,7 +549,8 @@ def _event_mvnormal_model(X, idx, z, kernel_fn):
     """
     Event/sample-wise multivariate normal likelihood.
     """
-    for i, (Xi, zi, sid) in enumerate(zip(X, z, idx)):
+    numpyro, dist = _require_numpyro()
+    for Xi, zi, sid in zip(X, z, idx):
         Xi = jnp.asarray(Xi, dtype=float)
         zi = jnp.asarray(zi, dtype=float).ravel()
 
@@ -528,6 +576,7 @@ def _default_prior_for_param(param_name):
         gamma2 ~ Beta(2, 2)
         beta = 2 * gamma2
     """
+    numpyro, dist = _require_numpyro()
     if param_name == "r":
         return dist.InverseGamma(concentration=2.0, rate=30.0)
     elif param_name == "beta":
@@ -563,6 +612,7 @@ def _build_model_spec(
     prior : dict, numpyro distribution, or None, default None
         User-supplied prior specification.
     """
+    numpyro, dist = _require_numpyro()
     data = _normalize_train_data(train_data)
     param_names = tuple(param_names)
     prior_dict = _coerce_prior_dict(prior, param_names)
@@ -708,7 +758,7 @@ def _pooled_lppd(loglik_dict):
     return float(logsumexp(loglik_tot) - np.log(ll_df.shape[0]))
 
 
-def _blockwise_loo_idata(loglik_dict):
+def _blockwise_loo_idata(loglik_dict, chain_samples):
     """
     Build an ArviZ object for block/event-wise LOO.
     Returns None when there is only one block/event.
@@ -718,8 +768,12 @@ def _blockwise_loo_idata(loglik_dict):
     if ll_df.shape[1] < 2:
         return None
 
-    ll = ll_df.to_numpy()[None, :, :]  # shape = (chain=1, draw=n_post, obs=n_blocks)
-    return az.from_dict(log_likelihood={"log_lik": ll})
+    az = _require_arviz()
+    posterior = {name: np.asarray(values) for name, values in chain_samples.items()}
+    n_chain, n_draw = next(iter(posterior.values())).shape[:2]
+    ll = ll_df.to_numpy().reshape(n_chain, n_draw, ll_df.shape[1])
+    return az.from_dict(posterior=posterior, log_likelihood={"log_lik": ll},
+                        coords={"block": ll_df.columns.tolist()}, dims={"log_lik": ["block"]})
 
 
 # main function for numpyro Bayesian MCMC estimation
@@ -764,7 +818,8 @@ def run_model(
         Output of modelEXP(...), modelGAU(...), etc., or a list of such outputs.
     test_data : dict or None, default None
         Optional evaluation dataset. If provided, it is normalized in the same way
-        as the training data and used for LPPD evaluation for every model.
+        as the training data and used for joint LPPD evaluation for every model.
+        Blockwise PSIS-LOO always uses training blocks, not test_data.
     n_warmup : int, default 1000
         Number of warmup draws.
     n_samples : int, default 1000
@@ -783,6 +838,10 @@ def run_model(
         LPPD summary, and LOO-based ranking.
     """
 
+    numpyro, _ = _require_numpyro()
+    az = _require_arviz()
+    from numpyro.infer import MCMC, NUTS, Predictive, log_likelihood
+    numpyro.enable_validation(True)
     numpyro.set_host_device_count(n_chains)
 
     if isinstance(models, dict):
@@ -846,7 +905,10 @@ def run_model(
         posterior_samples[model_name] = samples
         parameter_samples[model_name] = _samples_to_dataframe(samples)
 
-        predictive = Predictive(model_fn, posterior_samples=samples)
+        # Replicated observations, not the observed values copied into each draw.
+        predictive = Predictive(numpyro.handlers.uncondition(model_fn),
+                                posterior_samples=mcmc.get_samples(group_by_chain=True),
+                                batch_ndims=2)
         post_pred_samples = predictive(
             jax.random.PRNGKey(int(seed) + 1),
             **train_data,
@@ -861,11 +923,12 @@ def run_model(
 
         # Use the same blockwise log-likelihood object as the original code
         ll_dict = log_likelihood(model_fn, samples, **eval_data)
-        ll_df = _blockwise_loglik_dataframe(ll_dict)
         lppd_val = _pooled_lppd(ll_dict)
 
-        # Blockwise/event-wise LOO is only meaningful when there are at least 2 blocks
-        loo_idata = _blockwise_loo_idata(ll_dict)
+        # PSIS-LOO must use the data that conditioned the posterior. Holdout
+        # likelihoods are appropriate for LPPD, not for importance-weighted LOO.
+        train_ll = ll_dict if eval_data is train_data else log_likelihood(model_fn, samples, **train_data)
+        loo_idata = _blockwise_loo_idata(train_ll, mcmc.get_samples(group_by_chain=True))
         if loo_idata is None:
             loo_objects[model_name] = None
         else:
@@ -890,6 +953,10 @@ def run_model(
         )
 
     if len(pooled_idatas) > 1:
+        # Comparing different sets of held-out training blocks is meaningless.
+        block_ids = [tuple(idata.log_likelihood.coords["block"].values) for idata in pooled_idatas.values()]
+        if any(ids != block_ids[0] for ids in block_ids[1:]):
+            raise ValueError("LOO model comparison requires identical training blocks in identical order.")
         compare_df = az.compare(pooled_idatas, ic="loo")
     elif len(pooled_idatas) == 1:
         only_name = next(iter(pooled_idatas))

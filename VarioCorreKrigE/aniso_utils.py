@@ -974,7 +974,9 @@ def correfitdirect(
     row permutations. Pair orientation is kept exactly as in ``correfit``
     (lower input row index first); we deliberately do not reorder/reuse
     geometries across fields for these estimators. The resulting directional
-    curves are diagnostics, not jointly valid covariance structures.
+    curves are diagnostics, not jointly valid covariance structures. Symmetric
+    Pearson options pool both orientations through shared endpoint moments;
+    with no forward-neighbor cap they are row-order invariant up to roundoff.
     """
     _cf = importlib.import_module('.correfit', package=__package__) if __package__ else importlib.import_module('correfit')
     dt = str(distance_type).lower().strip()
@@ -984,7 +986,7 @@ def correfitdirect(
         raise ValueError('Directional correlations require 2D/3D spatial coordinates.')
     if max_distance is None or bin_size is None or not np.isfinite(max_distance) or not np.isfinite(bin_size) or max_distance <= 0 or bin_size <= 0:
         raise ValueError('max_distance and bin_size must be finite and positive.')
-    if correlation_type not in ('pearsonr', 'uncentered pearsonr', 'spearman'):
+    if correlation_type not in _cf._CORRELATION_TYPES:
         raise ValueError('Unsupported correlation_type.')
     if model_type is not None and (model_type not in _cf.CORRELATION_MODELS or model_type in ('damped_cosine_angle', 'angular_dissimilarity')):
         raise ValueError('model_type must be a distance-based correlation kernel or None.')
@@ -1016,8 +1018,9 @@ def correfitdirect(
         ngrp = df[index_col].nunique(dropna=True) if df is not None and mode == 'pool' else 1
         fields = tqdm(fields, total=ngrp, desc='Directional within-field correlations')
 
-    # [N, sum_x, sum_y, sum_x2, sum_y2, sum_xy] per direction and lag.
-    moments = {s['label']: np.zeros((6, nmax), dtype=float) for s in specs}
+    # Unique unordered pair counts per direction and lag.
+    counts = {s['label']: np.zeros(nmax, dtype=np.int64) for s in specs}
+    symmetric = {s['label']: _cf._SymmetricPearsonBins(nmax) for s in specs} if correlation_type in _cf._SYMMETRIC_PEARSON else None
     rank_samples = {s['label']: ([[] for _ in range(nmax)], [[] for _ in range(nmax)]) for s in specs} if correlation_type == 'spearman' else None
     n_groups = 0
     for vals, coords in fields:
@@ -1040,14 +1043,9 @@ def correfitdirect(
                     continue
                 bins = bidx[keep]
                 x, y = vals[i[keep]], vals[j[keep]]
-                m = moments[name]
-                m[0] += np.bincount(bins, minlength=nmax)
-                if rank_samples is None:
-                    m[1] += np.bincount(bins, weights=x, minlength=nmax)
-                    m[2] += np.bincount(bins, weights=y, minlength=nmax)
-                    m[3] += np.bincount(bins, weights=x*x, minlength=nmax)
-                    m[4] += np.bincount(bins, weights=y*y, minlength=nmax)
-                    m[5] += np.bincount(bins, weights=x*y, minlength=nmax)
+                counts[name] += np.bincount(bins, minlength=nmax)
+                if symmetric is not None:
+                    symmetric[name].add(bins, x, y)
                 else:
                     a, b = rank_samples[name]
                     for k in np.unique(bins):
@@ -1058,28 +1056,15 @@ def correfitdirect(
     rows, results = [], {}
     for spec in specs:
         name = spec['label']
-        n, sx, sy, sx2, sy2, sxy = moments[name]
+        n = counts[name]
         result_rho = np.full(nmax, np.nan)
-        if rank_samples is not None:
+        if symmetric is not None:
+            result_rho = symmetric[name].correlation(correlation_type)
+        elif rank_samples is not None:
             aa, bb = rank_samples[name]
             for k in np.flatnonzero(n >= 3):
                 x = np.concatenate(aa[k]); y = np.concatenate(bb[k])
-                result_rho[k] = _cf.spearmanr_bin(x, y)
-        else:
-            valid = n >= 3
-            if correlation_type == 'pearsonr':
-                with np.errstate(divide='ignore', invalid='ignore'):
-                    sxx = sx2 - sx*sx / n
-                    syy = sy2 - sy*sy / n
-                    num = sxy - sx*sy / n
-                    tolx = 64 * np.finfo(float).eps * np.maximum(sx2, 1.0)
-                    toly = 64 * np.finfo(float).eps * np.maximum(sy2, 1.0)
-                    valid &= (sxx > tolx) & (syy > toly)
-                    result_rho[valid] = num[valid] / np.sqrt(sxx[valid]*syy[valid])
-            else:
-                den = np.sqrt(sx2 * sy2)
-                valid &= den > 0
-                result_rho[valid] = sxy[valid] / den[valid]
+                result_rho[k] = _cf._symmetric_spearman(x, y)
         finite = np.isfinite(result_rho)
         result_rho[finite] = np.clip(result_rho[finite], -1., 1.)
         df_n_obs[name] = n.astype(np.int64)

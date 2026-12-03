@@ -205,6 +205,11 @@ def ordinary_kriging(
     X = np.asarray(coords, float)
     XT = np.asarray(targets, float)
 
+    from VarioCorreKrigE.krig_utils import _validate_kriging_inputs, _checked_prediction_variance
+    z, X, XT, target_type = _validate_kriging_inputs(
+        z, X, XT, distance_type, max_neighbors, target_type,
+        same_observation_indices, future_error_var, obs_error_cov)
+
     n = z.size
     m = XT.shape[0]
 
@@ -243,7 +248,7 @@ def ordinary_kriging(
 
         est = W @ z
         wTc = np.einsum("ij,ij->i", W, C_nt.T)
-        var = np.maximum(target_variance - wTc - mu, 0.0)
+        var = _checked_prediction_variance(target_variance - wTc - mu, target_variance)
 
         return (est, var, W) if return_weights else (est, var)
 
@@ -266,6 +271,12 @@ def ordinary_kriging(
     for j in range(m):
         idx = np.asarray(nn_ind[j], dtype=int)
 
+        if target_type == "same":
+            # A tied collocated neighbour must not displace the identified record.
+            global_id = int(same_observation_indices[j])
+            if global_id not in idx:
+                idx = idx.copy()
+                idx[-1] = global_id
         X_loc = X[idx]
         z_loc = z[idx]
 
@@ -305,7 +316,7 @@ def ordinary_kriging(
         w = W_loc[0]
 
         est[j] = w @ z_loc
-        var[j] = np.maximum(target_variance[0] - (w @ C_nt[:, 0]) - mu_loc[0], 0.0)
+        var[j] = _checked_prediction_variance(target_variance[0] - (w @ C_nt[:, 0]) - mu_loc[0], target_variance[0])
 
         if return_weights:
             W_full[j, idx] = w
@@ -374,7 +385,8 @@ def ordinary_kriging_custom_corr(
     est = W @ z
     wTc = np.einsum("ij,ij->i", W, C_nt.T)
     var = sigma2_used - wTc - mu
-    var = np.maximum(var, 0.0)
+    from .krig_utils import _checked_prediction_variance
+    var = _checked_prediction_variance(var, sigma2_used)
 
     if return_weights:
         return est, var, W
@@ -441,7 +453,8 @@ def ordinary_kriging_custom_vario(
 
     est = W @ z
     wTc = np.einsum("ij,ij->i", W, C_nt.T)
-    var = np.maximum(sigma2_used - wTc - mu, 0.0)
+    from .krig_utils import _checked_prediction_variance
+    var = _checked_prediction_variance(sigma2_used - wTc - mu, sigma2_used)
 
     if return_weights:
         return est, var, W

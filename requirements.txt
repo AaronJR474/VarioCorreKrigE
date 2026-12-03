@@ -1,6 +1,5 @@
-# Core dependencies for VarioCorreKrigE v3.0.0.
-# This file is read by pyproject.toml to populate the wheel dependencies.
-# Optional Bayesian/Jupyter tools are declared as extras in pyproject.toml.
+# Runtime dependencies. pyproject.toml reads this file when building the package.
+# Bayesian inference, notebook tools and test dependencies are optional extras.
 numpy>=1.26.4
 pandas>=2.2.3
 matplotlib>=3.9.2

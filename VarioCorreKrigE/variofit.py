@@ -1728,6 +1728,32 @@ def _binned_semivariogram_from_pairs(
         gamma_full[keep].reshape(-1, 1),
     )
 
+def _stream_scalar_matheron(values, coords, distance_type, max_distance, bin_size,
+                            *, balltree_leaf_size=40, max_neighbors=None,
+                            query_chunk_size=512, lag_repr="center"):
+    """Exact binned scalar Matheron estimator without retaining all pairs.
+
+    Use the same finite-value and strict lag masks as the pair-array path.
+    Accumulation order may change floating-point sums at roundoff scale.
+    """
+    values=np.asarray(values,float).ravel()
+    nmax=int(np.ceil(float(max_distance)/float(bin_size)))
+    if nmax<=0: raise ValueError("max_distance / bin_size must be > 0.")
+    count=np.zeros(nmax,dtype=np.int64); total=np.zeros(nmax,dtype=float)
+    for i,j,d in _iter_unique_balltree_pairs(coords,distance_type,max_distance,bin_size,
+            balltree_leaf_size=balltree_leaf_size,max_neighbors=max_neighbors,query_chunk_size=query_chunk_size):
+        dz=np.abs(values[i]-values[j])
+        keep=np.isfinite(d)&np.isfinite(dz)&(d>=0)&(d<=float(max_distance))
+        k=np.minimum(np.floor(d[keep]/float(bin_size)).astype(np.int64),nmax-1)
+        count+=np.bincount(k,minlength=nmax)
+        total+=np.bincount(k,weights=.5*dz[keep]**2,minlength=nmax)
+    if not count.any(): raise ValueError("No pair distances fell into [0, max_distance]; check max_distance/bin_size.")
+    h=_make_lag_axis(nmax,bin_size,lag_repr=lag_repr,max_distance=max_distance)
+    g=np.full(nmax,np.nan);np.divide(total,count,out=g,where=count>0)
+    use=np.isfinite(g)
+    return tuple(a.reshape(-1,1) for a in (h,count.astype(float),g,h[use],count[use].astype(float),g[use]))
+
+
 def _bootstrap_summary(arr, qlo=2.5, qhi=97.5):
     """
     Summarise bootstrap samples column-wise.
@@ -1768,8 +1794,8 @@ def _bootstrap_summary(arr, qlo=2.5, qhi=97.5):
     )
 
 
-def variofit(values, coordinates, distance_type, max_distance, bin_size, estimator_type, model_type, weight_fn,
-             weight_params, xmax_factor=2.0, fix_nugget=True, fix_sill=False, plot=False, plot_path=None,
+def variofit(values, coordinates, distance_type, max_distance, bin_size, estimator_type, model_type, weight_fn=None,
+             weight_params=None, xmax_factor=2.0, fix_nugget=True, fix_sill=False, plot=False, plot_path=None,
              balltree_leaf_size=40, max_neighbors=None,
              bootstrap=None, bootstrap_method="pair", bootstrap_ci=(2.5, 97.5), random_state=None,
              transform=None, lag_repr="center", query_chunk_size=512,
@@ -2050,16 +2076,21 @@ def variofit(values, coordinates, distance_type, max_distance, bin_size, estimat
     # -------------------------------------------------
     # main pair list and experimental semivariogram
     # -------------------------------------------------
-    d, dz = _build_pair_arrays(
-        values, coords, distance_type, max_distance, bin_size,
-        balltree_leaf_size=balltree_leaf_size,
-        max_neighbors=max_neighbors,
-        query_chunk_size=query_chunk_size,
-    )
-
-    h_full, n_full, gamma_full, h_lag, n_obs, gamma = _binned_semivariogram_from_pairs(
-        d, dz, bin_size, max_distance, estimator_type, semivarioest_fn, lag_repr=lag_repr
-    )
+    if estimator_type == "Matheron" and bootstrap is None:
+        h_full, n_full, gamma_full, h_lag, n_obs, gamma = _stream_scalar_matheron(
+            values, coords, distance_type, max_distance, bin_size,
+            balltree_leaf_size=balltree_leaf_size, max_neighbors=max_neighbors,
+            query_chunk_size=query_chunk_size, lag_repr=lag_repr)
+    else:
+        d, dz = _build_pair_arrays(
+            values, coords, distance_type, max_distance, bin_size,
+            balltree_leaf_size=balltree_leaf_size,
+            max_neighbors=max_neighbors,
+            query_chunk_size=query_chunk_size,
+        )
+        h_full, n_full, gamma_full, h_lag, n_obs, gamma = _binned_semivariogram_from_pairs(
+            d, dz, bin_size, max_distance, estimator_type, semivarioest_fn, lag_repr=lag_repr
+        )
 
     if h_lag.size == 0:
         raise ValueError(
@@ -4016,10 +4047,9 @@ def _compute_distance_and_ratio(coords, distance_type, bin_size):
         if theta_deg.ndim == 2:
             if theta_deg.shape[1] != 1:
                 raise ValueError("angular distance requires a single angular coordinate per row.")
-        theta = np.radians(theta_deg.ravel())
-        cos_diff = np.cos(theta[:, None] - theta[None, :])
-        ang_rad = np.arccos(np.clip(cos_diff, -1.0, 1.0))
-        distance = np.degrees(ang_rad)
+        theta = np.mod(theta_deg.ravel(), 360.0)
+        delta = np.abs(theta[:, None] - theta[None, :])
+        distance = np.minimum(delta, 360.0 - delta)
         distance_ratio = np.floor(distance / float(bin_size)).astype(int)
 
     else:

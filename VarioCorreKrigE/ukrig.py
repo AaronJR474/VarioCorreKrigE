@@ -84,9 +84,8 @@ def _uk_from_cov(y, K, C, tvar, F, FT, *, return_weights):
     Wt = KiC + KiF @ correction     # shape (n, m)
     pred = Wt.T @ y
     variance = tvar - np.einsum('ij,ij->j', C, KiC) + np.einsum('ij,ij->j', D, correction)
-    if np.min(variance) < -1e-7*max(float(np.max(np.abs(tvar))), 1.):
-        raise RuntimeError("Negative universal kriging variance indicates an invalid covariance or unstable solve.")
-    variance = np.maximum(variance, 0.)
+    from .krig_utils import _checked_prediction_variance
+    variance = _checked_prediction_variance(variance, tvar)
     return pred, variance, Wt.T if return_weights else None
 
 
@@ -157,10 +156,10 @@ def universal_kriging(
     """
     y = np.asarray(values, float).reshape(-1)
     X, T = np.asarray(coords, float), np.asarray(targets, float)
-    if X.ndim != 2 or T.ndim != 2 or X.shape[1] != T.shape[1] or len(X) != len(y) or len(T) == 0:
-        raise ValueError("values, coords and targets must have compatible nonempty shapes (n,), (n,d), (m,d).")
-    if not np.isfinite(y).all() or not np.isfinite(X).all() or not np.isfinite(T).all():
-        raise ValueError("Kriging coordinates and values must be finite.")
+    from VarioCorreKrigE.krig_utils import _validate_kriging_inputs
+    y, X, T, target_type = _validate_kriging_inputs(
+        y, X, T, distance_type, max_neighbors, target_type,
+        same_observation_indices, future_error_var, obs_error_cov)
     F, FT = _design_matrices(X, T, drift, drift_obs, drift_targets, add_intercept)
     n, m = len(X), len(T)
     error_variance = _observation_error_variances(obs_error_var, n)
@@ -187,6 +186,10 @@ def universal_kriging(
     for j, idx in enumerate(nn):
         idx = np.asarray(idx, dtype=int)
         if target_type == "same":
+            global_id = int(same_observation_indices[j])
+            if global_id not in idx:
+                idx = idx.copy()
+                idx[-1] = global_id
             if same_observation_indices is None:
                 raise ValueError("target_type='same' requires same_observation_indices.")
             selected = np.flatnonzero(idx == int(np.asarray(same_observation_indices)[j]))
