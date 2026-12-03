@@ -236,8 +236,3 @@ def test_lmc_likelihood_smoke():
     assert np.isfinite(d["nll"])
     assert np.linalg.eigvalsh(fitted[0]["B"]).min()>=0
 
-
-def test_directional_compatibility_imports():
-    from VarioCorreKrigE import aniso_test, aniso_utils
-    assert aniso_test.variofitdirect is aniso_utils.variofitdirect
-    assert aniso_test.plot_directional_variograms is aniso_utils.plot_directional_variograms

@@ -1,3 +1,5 @@
+![Cover](https://raw.githubusercontent.com/AaronJR474/VarioCorreKrigE/main/Examples/Data/output.png)
+
 # VarioCorreKrigE: Variogram, Correlation and Kriging Estimation
 
 [![PyPI](https://img.shields.io/pypi/v/VarioCorreKrigE)](https://pypi.org/project/VarioCorreKrigE/) [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/AaronJR474/VarioCorreKrigE/blob/main/LICENSE)
@@ -5,8 +7,6 @@
 VarioCorreKrigE is a Python package for geostatistical analysis, developed with engineering applications in mind. It provides functions for estimating spatial variograms and correlations, fitting covariance models, predicting values at unsampled locations and generating spatially correlated realizations. Applications include ground-motion residuals, site properties such as Vs30 and Kappa0, and three-dimensional soil-property estimation from CPT profiles.
 
 The fitted parameter dictionaries can be inspected, modified and reused across kriging and simulation. Users can also supply their own covariance or correlation functions, including models that depend on several site or source-related dissimilarities rather than separation distance alone.
-
-![Sequential Gaussian simulation of New Zealand ground-motion residuals: ensemble mean and percentiles](https://raw.githubusercontent.com/AaronJR474/VarioCorreKrigE/main/Examples/Data/output.png)
 
 ## Installation
 
@@ -222,7 +222,13 @@ from VarioCorreKrigE.bayes_krig import bayes_krig
 from VarioCorreKrigE.jax_models import modelEXP, run_model
 ```
 
-![Empirical Bayesian ordinary kriging predictions and uncertainty](https://raw.githubusercontent.com/AaronJR474/VarioCorreKrigE/main/Examples/Data/EBK.png)
+The following example uses saved posterior draws for the New Zealand Kappa0 distance, Vs30 dissimilarity and nugget model (ESn). The posterior correlation curves describe distinct site pairs and show how the correlation changes with separation distance and Vs30 contrast. Shading denotes the 5th–95th posterior percentiles.
+
+![Posterior covariance parameters and spatial correlation curves for Kappa0](https://raw.githubusercontent.com/AaronJR474/VarioCorreKrigE/main/Examples/Data/readme_bayesian_covariance.png)
+
+The same model is used for empirical Bayesian ordinary kriging on a 9 km grid, using 128 of the 4,000 saved posterior draws. The maps show the predictive mean, standard deviation (including covariance parameter uncertainty) and probability of exceeding the observed median Kappa0.
+
+![Empirical Bayesian ordinary kriging of Kappa0: mean, standard deviation and exceedance probability](https://raw.githubusercontent.com/AaronJR474/VarioCorreKrigE/main/Examples/Data/EBK.png)
 
 ## Practical considerations
 
@@ -233,7 +239,13 @@ from VarioCorreKrigE.jax_models import modelEXP, run_model
 
 ![Three-dimensional CPT-based kriged volume with depth slices and intersecting sections](https://raw.githubusercontent.com/AaronJR474/VarioCorreKrigE/main/Examples/Data/readme_3d_kriging.png)
 
-The 3D CPT example uses depth relative to borehole collars unless a consistent elevation datum is supplied.
+The horizontal slices show the ordinary kriging estimate and variance at 4, 10 and 16 m below the borehole collars. Each row uses a common colour scale across depths.
+
+![CPT horizontal depth slices: kriging estimates and variances at 4, 10 and 16 m](https://raw.githubusercontent.com/AaronJR474/VarioCorreKrigE/main/Examples/Data/readme_3d_sections.png)
+
+![CPT median cone tip resistance at 4, 10 and 16 m after inverse normal-score transformation](https://raw.githubusercontent.com/AaronJR474/VarioCorreKrigE/main/Examples/Data/readme_3d_qc_slices.png)
+
+The second figure shows the conditional median of cone tip resistance ($q_c$) in the original measurement units, after inverse normal-score transformation. The 3D CPT example uses depth relative to borehole collars unless a consistent elevation datum is supplied.
 
 ## Examples
 
