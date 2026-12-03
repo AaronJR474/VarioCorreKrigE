@@ -2,7 +2,10 @@
 
 # VarioCorreKrigE: Variogram, Correlation and Kriging Estimation
 
-[![PyPI](https://img.shields.io/pypi/v/VarioCorreKrigE)](https://pypi.org/project/VarioCorreKrigE/) [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/AaronJR474/VarioCorreKrigE/blob/main/LICENSE)
+[![PyPI](https://img.shields.io/pypi/v/variocorrekrige?color=blue&label=PyPI)](https://pypi.org/project/VarioCorreKrigE/)
+[![Python](https://img.shields.io/pypi/pyversions/variocorrekrige)](https://pypi.org/project/VarioCorreKrigE/)
+[![Tests](https://github.com/AaronJR474/VarioCorreKrigE/actions/workflows/tests.yml/badge.svg)](https://github.com/AaronJR474/VarioCorreKrigE/actions/workflows/tests.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/AaronJR474/VarioCorreKrigE/blob/main/LICENSE)
 
 VarioCorreKrigE is a Python package for geostatistical analysis, developed with engineering applications in mind. It provides functions for estimating spatial variograms and correlations, fitting covariance models, predicting values at unsampled locations and generating spatially correlated realizations. Applications include ground-motion residuals, site properties such as Vs30 and Kappa0, and three-dimensional soil-property estimation from CPT profiles.
 
